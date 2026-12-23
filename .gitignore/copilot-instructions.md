@@ -1,0 +1,1 @@
+Follow all project rules in CLAUDE.md at the repository root. Read it before making changes.

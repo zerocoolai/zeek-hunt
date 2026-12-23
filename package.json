@@ -1,0 +1,68 @@
+{
+  "name": "zeek-mcp",
+  "version": "4.0.1",
+  "description": "MCP server for Zeek network analysis framework - query and analyze Zeek logs via AI",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "zeek-mcp": "dist/mcp-bin.js",
+    "zeek-mcp-http": "dist/http.js"
+  },
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsx watch src/mcp-bin.ts",
+    "start": "node dist/mcp-bin.js",
+    "start:http": "node dist/http.js",
+    "test": "vitest run",
+    "test:package": "node scripts/check-package.mjs",
+    "test:watch": "vitest",
+    "lint": "tsc --noEmit",
+    "generate-logs": "tsx scripts/generate-zeek-logs.ts",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "author": "Solomon Neas <me@solomonneas.dev>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lidless-labs/zeek-mcp.git"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "undici": "^7.28.0",
+    "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "@lidless-labs/effect-operator-kit": "github:lidless-labs/effect-operator-kit#f4f674f42688bbf88af89861c8675638c91a8fce",
+    "@types/node": "^25.6.0",
+    "tsup": "^8.4.0",
+    "tsx": "^4.19.3",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.12"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "mcpName": "io.github.lidless-labs/zeek-mcp",
+  "keywords": [
+    "zeek",
+    "zeek-mcp",
+    "suricata",
+    "nsm",
+    "network-security",
+    "traffic-analysis",
+    "threat-hunting",
+    "blue-team",
+    "soc",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "claude-code",
+    "lidless-labs"
+  ]
+}
