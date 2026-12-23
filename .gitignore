@@ -6,3 +6,7 @@ __pycache__/
 .claude.json
 *.parquet
 *.tar.gz
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/

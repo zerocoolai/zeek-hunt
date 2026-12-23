@@ -1,0 +1,10 @@
+#separator \x09
+#set_separator	,
+#empty_field	(empty)
+#unset_field	-
+#path	conn
+#open	2026-01-01-00-00-00
+#fields	ts	uid	id.orig_h	id.orig_p	id.resp_h	id.resp_p	proto	service	duration	orig_bytes	resp_bytes	conn_state
+#types	time	string	addr	port	addr	port	enum	set[string]	interval	count	count	string
+1767225600.125000	C-synthetic-0001	192.0.2.10	54321	198.51.100.20	443	tcp	ssl	1.25	128	512	SF
+1767225660.500000	C-synthetic-0002	192.0.2.11	53000	203.0.113.15	53	udp	dns	0.05	48	96	SF
