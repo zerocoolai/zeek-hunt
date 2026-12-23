@@ -1,0 +1,6 @@
+[project]
+name = "zeek-hunt"
+version = "0.1.0"
+description = "A Zeek log hunting and analysis service"
+requires-python = ">=3.11"
+dependencies = []

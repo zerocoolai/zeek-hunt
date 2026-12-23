@@ -1,0 +1,6 @@
+[paths]
+zeek_log_dir = "/opt/zeek/logs"
+parquet_dir = "/var/lib/zeek-hunt/parquet"
+
+[storage]
+retention_days = 90
