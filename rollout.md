@@ -4,7 +4,7 @@ One chunk per session, each on its own branch. Merge to main by pull request bef
 
 ## Release 1: conversion and secure queries
 - [x] 1. Repo layout, config, synthetic test logs
-- [ ] 2. TSV parser
+- [x] 2. TSV parser
 - [ ] 3. Parquet writer for conn: safe reruns, retention
 - [ ] 4. Remaining log types, including dhcp
 - [ ] 5. DuckDB queries, including unconverted logs

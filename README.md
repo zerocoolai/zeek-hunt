@@ -2,7 +2,7 @@
 
 Zeek Hunt is a Python rewrite for converting Zeek TSV logs to Parquet and running bounded threat hunts. The original TypeScript project is preserved as a reference under [`upstream/`](./upstream/); the root [`LICENSE`](./LICENSE) remains in place.
 
-This repository is at the start of the rewrite. The initial scaffold provides configuration loading and synthetic TSV fixtures. Log conversion, queries, MCP tools, and hunts are not implemented yet.
+This repository is at the start of the rewrite. It provides configuration loading and a streaming Zeek TSV parser for plain and gzip-compressed logs. Parquet conversion, queries, MCP tools, and hunts are not implemented yet.
 
 ## Requirements
 
@@ -24,6 +24,19 @@ The configuration loader is available as `zeek_hunt.config.load_config`. For exa
 ZEEK_HUNT_CONFIG=/etc/zeek-hunt/config.toml PYTHONPATH=src python3 -c \
   'from zeek_hunt.config import load_config; print(load_config())'
 ```
+
+## Parsing Zeek TSV logs
+
+Use `zeek_hunt.tsv.iter_tsv_file` to stream records from a Zeek TSV log. Files ending in `.gz` are decompressed while reading, and field values are converted using the types declared in the log's `#types` header.
+
+```python
+from zeek_hunt.tsv import iter_tsv_file
+
+for record in iter_tsv_file("/opt/zeek/logs/conn.log"):
+    print(record["uid"], record["id.orig_h"], record["id.resp_h"])
+```
+
+Malformed headers or records raise `TsvParseError`; record errors include the source line number. `parse_tsv_content` is available for small in-memory inputs and tests.
 
 ## Tests
 
