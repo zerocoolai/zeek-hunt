@@ -5,9 +5,10 @@ from __future__ import annotations
 import gzip
 import math
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 
 class TsvParseError(ValueError):
@@ -113,14 +114,18 @@ def parse_tsv_record(line: str, header: TsvHeader) -> dict[str, object] | None:
             record[field] = _convert_value(raw, field_type, header.set_separator)
         except ValueError as error:
             raise TsvParseError(
-                f"Invalid value for field {field!r} ({field_type}): {raw!r}."
+                f"Invalid value for field {field!r} ({field_type})."
             ) from error
 
     return record
 
 
-def iter_tsv_records(lines: Iterable[str]) -> Iterator[dict[str, object]]:
-    """Yield records from an open text stream without retaining the full log."""
+def iter_tsv_records(
+    lines: Iterable[str],
+    *,
+    on_reject: Callable[[int, TsvParseError], None] | None = None,
+) -> Iterator[dict[str, object]]:
+    """Yield records without retaining the full log; report rejects when requested."""
     header_lines: list[str] = []
     header: TsvHeader | None = None
 
@@ -144,6 +149,9 @@ def iter_tsv_records(lines: Iterable[str]) -> Iterator[dict[str, object]]:
         try:
             record = parse_tsv_record(line, header)
         except TsvParseError as error:
+            if on_reject is not None:
+                on_reject(line_number, error)
+                continue
             raise TsvParseError(f"Line {line_number}: {error}") from error
         if record is not None:
             yield record
@@ -160,12 +168,36 @@ def parse_tsv_content(content: str) -> list[dict[str, object]]:
     return list(iter_tsv_records(content.splitlines(keepends=True)))
 
 
-def iter_tsv_file(path: str | Path) -> Iterator[dict[str, object]]:
+def iter_tsv_file(
+    path: str | Path,
+    *,
+    on_reject: Callable[[int, TsvParseError], None] | None = None,
+) -> Iterator[dict[str, object]]:
     """Stream records from a UTF-8 Zeek TSV file, optionally gzip-compressed."""
+    with _open_tsv_text(path) as log_file:
+        yield from iter_tsv_records(log_file, on_reject=on_reject)
+
+
+def read_tsv_header(path: str | Path) -> TsvHeader:
+    """Read only the header of a Zeek TSV file."""
+    header_lines: list[str] = []
+    with _open_tsv_text(path) as log_file:
+        for line_number, line in enumerate(log_file, start=1):
+            if line_number == 1 and line.startswith("\ufeff"):
+                line = line[1:]
+            if line.startswith("#"):
+                header_lines.append(line)
+                continue
+            if not line.strip():
+                continue
+            break
+    return parse_tsv_header(header_lines)
+
+
+def _open_tsv_text(path: str | Path) -> TextIO:
     log_path = Path(path)
     opener = gzip.open if log_path.suffix == ".gz" else open
-    with opener(log_path, "rt", encoding="utf-8-sig", newline="") as log_file:
-        yield from iter_tsv_records(log_file)
+    return opener(log_path, "rt", encoding="utf-8-sig", newline="")
 
 
 def _parse_separator(value: str) -> str:

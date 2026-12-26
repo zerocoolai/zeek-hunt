@@ -62,6 +62,24 @@ class TsvParserTests(unittest.TestCase):
         with self.assertRaisesRegex(TsvParseError, "Expected 2 values, found 1"):
             parse_tsv_content("#fields\tts\tuid\n#types\ttime\tstring\n1.0\n")
 
+    def test_reports_rejected_lines_and_continues_when_callback_is_given(self) -> None:
+        content = "#fields\tts\tport\n#types\ttime\tport\n1.0\tbad\n2.0\t80\n"
+        rejected: list[tuple[int, TsvParseError]] = []
+
+        records = list(
+            iter_tsv_records(
+                content.splitlines(keepends=True),
+                on_reject=lambda line_number, error: rejected.append(
+                    (line_number, error)
+                ),
+            )
+        )
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["port"], 80)
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0][0], 3)
+
     def test_streams_gzip_tsv_file(self) -> None:
         content = (FIXTURES / "dns.tsv").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as temp_dir:

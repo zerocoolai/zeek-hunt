@@ -6,10 +6,10 @@ Read CLAUDE.md first, then this file, spec.md and rollout.md.
 - https://github.com/lidless-labs/zeek-mcp (TypeScript in the 4.0.0 listing; MIT, keep the license notice)
 
 ## Current status
-- Chunks 1 and 2 complete: the TypeScript upstream reference is under `upstream/`; the Python scaffold, configuration loader, synthetic TSV fixtures, and streaming TSV parser are in place.
+- Chunks 1–3 complete: the TypeScript upstream reference is under `upstream/`; the Python scaffold, configuration loader, synthetic TSV fixtures, streaming TSV parser, and conn-to-Parquet writer are in place.
 
 ## Next step
-- Chunk 3 in rollout.md: implement the Parquet writer for conn, including safe reruns and retention.
+- Chunk 4 in rollout.md: add the remaining supported Zeek log types to the conversion pipeline.
 
 ## Setup and commands
 - Python: `PYTHONPATH=src python3 -m unittest discover -s tests -v`
@@ -17,5 +17,5 @@ Read CLAUDE.md first, then this file, spec.md and rollout.md.
 - Python runtime floor: 3.11 (uses the standard-library `tomllib` parser).
 
 ## Known issues and failed approaches
-- The Python package has no Parquet conversion, query, or MCP functionality yet; those are later rollout chunks.
+- The writer currently supports conn logs only; additional log types, queries, and MCP functionality are later rollout chunks.
 - Full Python test suite passes on Python 3.14 with `PYTHONPATH=src`.

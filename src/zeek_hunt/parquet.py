@@ -1,0 +1,608 @@
+"""Conversion of Zeek conn logs to partitioned Parquet."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import shutil
+import sqlite3
+import tempfile
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import duckdb
+
+from zeek_hunt.tsv import TsvParseError, iter_tsv_file, read_tsv_header
+
+logger = logging.getLogger(__name__)
+
+_CATALOG_NAME = ".zeek-hunt-state.sqlite3"
+_BATCH_SIZE = 5_000
+_UINT64_MAX = (1 << 64) - 1
+
+
+@dataclass(frozen=True)
+class _ConnColumn:
+    name: str
+    zeek_type: str
+    duckdb_type: str
+    required: bool = False
+
+
+_CONN_COLUMNS = (
+    _ConnColumn("ts", "time", "TIMESTAMPTZ", True),
+    _ConnColumn("uid", "string", "VARCHAR", True),
+    _ConnColumn("id.orig_h", "addr", "VARCHAR", True),
+    _ConnColumn("id.orig_p", "port", "USMALLINT", True),
+    _ConnColumn("id.resp_h", "addr", "VARCHAR", True),
+    _ConnColumn("id.resp_p", "port", "USMALLINT", True),
+    _ConnColumn("proto", "enum", "VARCHAR", True),
+    _ConnColumn("service", "set[string]", "VARCHAR[]"),
+    _ConnColumn("duration", "interval", "DOUBLE"),
+    _ConnColumn("orig_bytes", "count", "UBIGINT"),
+    _ConnColumn("resp_bytes", "count", "UBIGINT"),
+    _ConnColumn("conn_state", "string", "VARCHAR", True),
+    _ConnColumn("local_orig", "bool", "BOOLEAN"),
+    _ConnColumn("local_resp", "bool", "BOOLEAN"),
+    _ConnColumn("missed_bytes", "count", "UBIGINT"),
+    _ConnColumn("history", "string", "VARCHAR"),
+    _ConnColumn("orig_pkts", "count", "UBIGINT"),
+    _ConnColumn("orig_ip_bytes", "count", "UBIGINT"),
+    _ConnColumn("resp_pkts", "count", "UBIGINT"),
+    _ConnColumn("resp_ip_bytes", "count", "UBIGINT"),
+    _ConnColumn("tunnel_parents", "set[string]", "VARCHAR[]"),
+)
+_CONN_COLUMN_BY_NAME = {column.name: column for column in _CONN_COLUMNS}
+_CONN_NAMES_SQL = ", ".join(f'"{column.name}"' for column in _CONN_COLUMNS)
+
+
+@dataclass(frozen=True)
+class ConversionResult:
+    source: Path
+    skipped: bool
+    rows_written: int
+    rejected_lines: int
+    output_files: tuple[Path, ...]
+
+
+def convert_conn_file(
+    source_path: str | Path,
+    parquet_dir: str | Path,
+    *,
+    retention_days: int = 90,
+    today: date | None = None,
+) -> ConversionResult:
+    """Convert one rotated conn TSV file atomically into Zstandard Parquet."""
+    _validate_retention_days(retention_days)
+    source = Path(source_path).expanduser().resolve(strict=True)
+    if not source.is_file():
+        raise ValueError(f"Conn log source is not a file: {source}")
+
+    parquet_root = _storage_root(parquet_dir, create=True)
+    if source == parquet_root or source.is_relative_to(parquet_root):
+        raise ValueError("Conn log source must not be inside PARQUET_DIR.")
+    source_stat = source.stat()
+    fingerprint = _source_fingerprint(
+        source, source_stat.st_size, source_stat.st_mtime_ns
+    )
+    header = read_tsv_header(source)
+    _validate_conn_header(header)
+
+    catalog = _open_catalog(parquet_root)
+    temporary_outputs: list[tuple[Path, Path]] = []
+    committed = False
+    skipped: tuple[int, int, tuple[tuple[str, bool], ...]] | None = None
+    try:
+        catalog.execute("BEGIN IMMEDIATE")
+        previous = catalog.execute(
+            "SELECT fingerprint, rows_written, rejected_lines "
+            "FROM converted_files WHERE source_path = ?",
+            [str(source)],
+        ).fetchone()
+        previous_outputs: tuple[tuple[str, bool], ...] = ()
+        if previous is not None:
+            previous_outputs = tuple(
+                catalog.execute(
+                    "SELECT relative_path, expired FROM converted_outputs "
+                    "WHERE source_path = ? ORDER BY relative_path",
+                    [str(source)],
+                ).fetchall()
+            )
+
+        if previous is not None and previous[0] == fingerprint and all(
+            expired or _managed_output_path(parquet_root, relative_path).is_file()
+            for relative_path, expired in previous_outputs
+        ):
+            skipped = (previous[1], previous[2], previous_outputs)
+            catalog.commit()
+            committed = True
+        else:
+            source_key = hashlib.sha256(
+                os.path.normcase(str(source)).encode("utf-8")
+            ).hexdigest()[:16]
+            old_paths = {relative_path for relative_path, _ in previous_outputs}
+            rows_written, rejected_lines, temporary_outputs = _stage_conn_file(
+                source,
+                parquet_root,
+                source_stat.st_size,
+                source_stat.st_mtime_ns,
+                source_key,
+            )
+            new_paths = {
+                final.relative_to(parquet_root).as_posix()
+                for _, final in temporary_outputs
+            }
+
+            for temporary, final in temporary_outputs:
+                os.replace(temporary, final)
+
+            for relative_path in old_paths - new_paths:
+                _managed_output_path(parquet_root, relative_path).unlink(missing_ok=True)
+
+            catalog.execute(
+                """
+                INSERT INTO converted_files
+                    (source_path, fingerprint, rows_written, rejected_lines, converted_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(source_path) DO UPDATE SET
+                    fingerprint = excluded.fingerprint,
+                    rows_written = excluded.rows_written,
+                    rejected_lines = excluded.rejected_lines,
+                    converted_at = excluded.converted_at
+                """,
+                [
+                    str(source),
+                    fingerprint,
+                    rows_written,
+                    rejected_lines,
+                    datetime.now(timezone.utc).isoformat(),
+                ],
+            )
+            catalog.execute(
+                "DELETE FROM converted_outputs WHERE source_path = ?", [str(source)]
+            )
+            catalog.executemany(
+                "INSERT INTO converted_outputs (source_path, relative_path, expired) "
+                "VALUES (?, ?, 0)",
+                [
+                    (str(source), relative_path)
+                    for relative_path in sorted(new_paths)
+                ],
+            )
+            catalog.commit()
+            committed = True
+    finally:
+        try:
+            if not committed:
+                catalog.rollback()
+        finally:
+            try:
+                catalog.close()
+            finally:
+                for temporary, _ in temporary_outputs:
+                    temporary.unlink(missing_ok=True)
+
+    apply_retention(parquet_root, retention_days, today=today)
+    if skipped is not None:
+        rows_written, rejected_lines, outputs = skipped
+        output_files = tuple(
+            _managed_output_path(parquet_root, relative_path)
+            for relative_path, expired in outputs
+            if not expired and _managed_output_path(parquet_root, relative_path).is_file()
+        )
+        return ConversionResult(
+            source=source,
+            skipped=True,
+            rows_written=rows_written,
+            rejected_lines=rejected_lines,
+            output_files=output_files,
+        )
+
+    output_files = tuple(
+        _managed_output_path(parquet_root, relative_path)
+        for relative_path in sorted(new_paths)
+        if _managed_output_path(parquet_root, relative_path).is_file()
+    )
+    return ConversionResult(
+        source=source,
+        skipped=False,
+        rows_written=rows_written,
+        rejected_lines=rejected_lines,
+        output_files=output_files,
+    )
+
+
+def apply_retention(
+    parquet_dir: str | Path,
+    retention_days: int = 90,
+    *,
+    today: date | None = None,
+) -> tuple[Path, ...]:
+    """Delete expired type/date/hour partitions under the configured Parquet root."""
+    _validate_retention_days(retention_days)
+    raw_root = Path(parquet_dir).expanduser()
+    if not raw_root.exists():
+        return ()
+    root = _storage_root(raw_root, create=False)
+    cutoff = (today or datetime.now(timezone.utc).date()) - timedelta(
+        days=retention_days
+    )
+    removed: list[Path] = []
+
+    for type_dir in root.iterdir():
+        if not type_dir.name.startswith("type="):
+            continue
+        if type_dir.is_symlink() or not type_dir.is_dir():
+            logger.warning("Skipping unsafe Parquet type path: %s", type_dir)
+            continue
+        for date_dir in type_dir.iterdir():
+            if not date_dir.name.startswith("date="):
+                continue
+            if date_dir.is_symlink() or not date_dir.is_dir():
+                logger.warning("Skipping unsafe Parquet date path: %s", date_dir)
+                continue
+            partition_date = _partition_date(date_dir.name[5:])
+            if partition_date is None:
+                logger.warning("Skipping invalid Parquet date partition: %s", date_dir)
+                continue
+            if partition_date >= cutoff:
+                continue
+            for hour_dir in date_dir.iterdir():
+                if not hour_dir.name.startswith("hour="):
+                    continue
+                if hour_dir.is_symlink() or not hour_dir.is_dir():
+                    logger.warning("Skipping unsafe Parquet hour path: %s", hour_dir)
+                    continue
+                hour_value = hour_dir.name[5:]
+                if (
+                    len(hour_value) != 2
+                    or not hour_value.isascii()
+                    or not hour_value.isdecimal()
+                    or int(hour_value) > 23
+                ):
+                    logger.warning("Skipping invalid Parquet hour partition: %s", hour_dir)
+                    continue
+                _assert_within_root(root, hour_dir)
+                shutil.rmtree(hour_dir)
+                removed.append(hour_dir)
+                logger.info("Removed expired Parquet partition: %s", hour_dir)
+
+    _mark_expired_outputs(root, cutoff)
+    return tuple(removed)
+
+
+def _stage_conn_file(
+    source: Path,
+    parquet_root: Path,
+    initial_size: int,
+    initial_mtime_ns: int,
+    source_key: str,
+) -> tuple[int, int, list[tuple[Path, Path]]]:
+    _create_stage_table_sql = ", ".join(
+        f'"{column.name}" {column.duckdb_type}'
+        + (" NOT NULL" if column.required else "")
+        for column in _CONN_COLUMNS
+    )
+    insert_sql = (
+        "INSERT INTO conn_rows VALUES ("
+        + ", ".join("?" for _ in range(len(_CONN_COLUMNS) + 2))
+        + ")"
+    )
+    rejected_lines = 0
+    rows_written = 0
+    batch: list[tuple[object, ...]] = []
+    temporary_outputs: list[tuple[Path, Path]] = []
+
+    with tempfile.TemporaryDirectory(
+        prefix=".zeek-hunt-stage-", dir=parquet_root
+    ) as stage_dir:
+        connection = duckdb.connect(str(Path(stage_dir) / "stage.duckdb"))
+        completed = False
+        try:
+            connection.execute("SET memory_limit = '2GB'")
+            connection.execute("SET threads = 2")
+            connection.execute("SET TimeZone = 'UTC'")
+            connection.execute(
+                "CREATE TABLE conn_rows ("
+                + _create_stage_table_sql
+                + ', "_partition_date" DATE NOT NULL, "_partition_hour" INTEGER NOT NULL)'
+            )
+
+            def reject_line(line_number: int, error: TsvParseError) -> None:
+                nonlocal rejected_lines
+                rejected_lines += 1
+                logger.warning(
+                    "Rejected conn record in %s at line %d: %s",
+                    source.name,
+                    line_number,
+                    error,
+                )
+
+            for record in iter_tsv_file(source, on_reject=reject_line):
+                try:
+                    values, partition_date, partition_hour = _record_to_values(record)
+                except TsvParseError as error:
+                    rejected_lines += 1
+                    logger.warning(
+                        "Rejected conn record in %s: %s", source.name, error
+                    )
+                    continue
+                batch.append((*values, partition_date, partition_hour))
+                if len(batch) >= _BATCH_SIZE:
+                    connection.executemany(insert_sql, batch)
+                    rows_written += len(batch)
+                    batch.clear()
+
+            if batch:
+                connection.executemany(insert_sql, batch)
+                rows_written += len(batch)
+                batch.clear()
+
+            final_stat = source.stat()
+            if (
+                final_stat.st_size != initial_size
+                or final_stat.st_mtime_ns != initial_mtime_ns
+            ):
+                raise OSError(f"Conn log changed while being converted: {source}")
+
+            partitions = connection.execute(
+                """
+                SELECT DISTINCT "_partition_date", "_partition_hour"
+                FROM conn_rows
+                ORDER BY 1, 2
+                """
+            ).fetchall()
+            selected_fields = _CONN_NAMES_SQL
+            for partition_date, partition_hour in partitions:
+                output_dir = (
+                    parquet_root
+                    / "type=conn"
+                    / f"date={partition_date.isoformat()}"
+                    / f"hour={partition_hour:02d}"
+                )
+                _create_partition_directory(parquet_root, output_dir)
+                final_path = output_dir / f"conn-{source_key}.parquet"
+                with tempfile.NamedTemporaryFile(
+                    prefix=".conn-",
+                    suffix=".parquet",
+                    dir=output_dir,
+                    delete=False,
+                ) as temporary_file:
+                    temporary_path = Path(temporary_file.name)
+                temporary_path.unlink()
+                temporary_outputs.append((temporary_path, final_path))
+                sql_path = temporary_path.resolve().as_posix().replace("'", "''")
+                copy_sql = (
+                    f"COPY (SELECT {selected_fields} FROM conn_rows "
+                    'WHERE "_partition_date" = ? AND "_partition_hour" = ?) '
+                    f"TO '{sql_path}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                )
+                connection.execute(copy_sql, [partition_date, partition_hour])
+            connection.close()
+            completed = True
+        finally:
+            if not completed:
+                try:
+                    connection.close()
+                finally:
+                    for temporary, _ in temporary_outputs:
+                        temporary.unlink(missing_ok=True)
+
+    return rows_written, rejected_lines, temporary_outputs
+
+
+def _record_to_values(
+    record: dict[str, object],
+) -> tuple[tuple[object, ...], date, int]:
+    values: list[object] = []
+    partition_date: date | None = None
+    partition_hour: int | None = None
+
+    for column in _CONN_COLUMNS:
+        value = record.get(column.name)
+        if value is None:
+            if column.required:
+                raise TsvParseError(f"Required conn field {column.name!r} is unset.")
+            values.append(None)
+            continue
+
+        if column.zeek_type == "time":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TsvParseError("Invalid conn timestamp.")
+            try:
+                timestamp = datetime.fromtimestamp(float(value), timezone.utc)
+            except (OverflowError, OSError, ValueError) as error:
+                raise TsvParseError("Invalid conn timestamp.") from error
+            partition_date = timestamp.date()
+            partition_hour = timestamp.hour
+            values.append(timestamp)
+        elif column.zeek_type == "port":
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 0 <= value <= 65_535
+            ):
+                raise TsvParseError(f"Invalid port in conn field {column.name!r}.")
+            values.append(value)
+        elif column.zeek_type == "count":
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 0 <= value <= _UINT64_MAX
+            ):
+                raise TsvParseError(f"Invalid count in conn field {column.name!r}.")
+            values.append(value)
+        elif column.zeek_type == "interval":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TsvParseError(f"Invalid interval in conn field {column.name!r}.")
+            values.append(float(value))
+        elif column.zeek_type == "bool":
+            if not isinstance(value, bool):
+                raise TsvParseError(f"Invalid boolean in conn field {column.name!r}.")
+            values.append(value)
+        elif column.zeek_type == "set[string]":
+            if not isinstance(value, list) or any(
+                not isinstance(item, str) for item in value
+            ):
+                raise TsvParseError(f"Invalid set in conn field {column.name!r}.")
+            values.append(value)
+        elif not isinstance(value, str):
+            raise TsvParseError(f"Invalid text in conn field {column.name!r}.")
+        else:
+            values.append(value)
+
+    if partition_date is None or partition_hour is None:
+        raise TsvParseError("Conn record is missing its timestamp.")
+    return tuple(values), partition_date, partition_hour
+
+
+def _validate_conn_header(header: TsvHeader) -> None:
+    header_types = dict(zip(header.fields, header.types))
+    required = {column.name for column in _CONN_COLUMNS if column.required}
+    missing = sorted(required - header_types.keys())
+    unknown = sorted(header_types.keys() - _CONN_COLUMN_BY_NAME.keys())
+    if missing:
+        raise TsvParseError(
+            f"Conn header is missing required fields: {', '.join(missing)}."
+        )
+    if unknown:
+        raise TsvParseError(f"Conn header has unsupported fields: {', '.join(unknown)}.")
+    mismatched = [
+        f"{column.name} (expected {column.zeek_type}, got {header_types[column.name]})"
+        for column in _CONN_COLUMNS
+        if column.name in header_types
+        and header_types[column.name] != column.zeek_type
+    ]
+    if mismatched:
+        raise TsvParseError(
+            "Conn header field types do not match the fixed schema: "
+            + ", ".join(mismatched)
+            + "."
+        )
+
+
+def _open_catalog(parquet_root: Path) -> sqlite3.Connection:
+    catalog_path = parquet_root / _CATALOG_NAME
+    if catalog_path.is_symlink():
+        raise ValueError(f"Parquet catalog must not be a symbolic link: {catalog_path}")
+    catalog = sqlite3.connect(catalog_path, timeout=30)
+    catalog.execute("PRAGMA foreign_keys = ON")
+    catalog.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS converted_files (
+            source_path TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            rows_written INTEGER NOT NULL,
+            rejected_lines INTEGER NOT NULL,
+            converted_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS converted_outputs (
+            source_path TEXT NOT NULL REFERENCES converted_files(source_path)
+                ON DELETE CASCADE,
+            relative_path TEXT NOT NULL,
+            expired INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source_path, relative_path)
+        );
+        """
+    )
+    catalog.commit()
+    return catalog
+
+
+def _managed_output_path(root: Path, relative_path: str) -> Path:
+    candidate = Path(relative_path)
+    if candidate.is_absolute():
+        raise ValueError(f"Invalid Parquet catalog path: {relative_path!r}")
+    output_path = root / candidate
+    if output_path.is_symlink():
+        raise ValueError(f"Parquet output must not be a symbolic link: {output_path}")
+    _assert_within_root(root, output_path)
+    return output_path
+
+
+def _create_partition_directory(root: Path, partition_dir: Path) -> None:
+    current = root
+    for part in partition_dir.relative_to(root).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Parquet partition must not traverse a symbolic link: {current}")
+        _assert_within_root(root, current)
+        current.mkdir(exist_ok=True)
+
+
+def _assert_within_root(root: Path, path: Path) -> None:
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"Path is outside PARQUET_DIR: {path}")
+
+
+def _source_fingerprint(source: Path, size: int, mtime_ns: int) -> str:
+    identity = f"{os.path.normcase(str(source))}\0{size}\0{mtime_ns}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _storage_root(path: str | Path, *, create: bool) -> Path:
+    root = Path(path).expanduser()
+    if root.is_symlink():
+        raise ValueError(f"PARQUET_DIR must not be a symbolic link: {root}")
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"PARQUET_DIR is not a directory: {root}")
+    resolved = root.resolve()
+    if resolved == Path(resolved.anchor):
+        raise ValueError("PARQUET_DIR must not be a filesystem root.")
+    return resolved
+
+
+def _validate_retention_days(retention_days: int) -> None:
+    if (
+        isinstance(retention_days, bool)
+        or not isinstance(retention_days, int)
+        or retention_days < 1
+    ):
+        raise ValueError("retention_days must be a positive integer.")
+
+
+def _partition_date(value: str) -> date | None:
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == value else None
+
+
+def _mark_expired_outputs(root: Path, cutoff: date) -> None:
+    catalog_path = root / _CATALOG_NAME
+    if not catalog_path.exists():
+        return
+    if catalog_path.is_symlink():
+        raise ValueError(f"Parquet catalog must not be a symbolic link: {catalog_path}")
+    catalog = sqlite3.connect(catalog_path, timeout=30)
+    try:
+        catalog.execute("PRAGMA foreign_keys = ON")
+        outputs = catalog.execute(
+            "SELECT source_path, relative_path FROM converted_outputs"
+        ).fetchall()
+        expired_rows = []
+        for source_path, relative_path in outputs:
+            partition_date = _output_partition_date(relative_path)
+            if partition_date is not None and partition_date < cutoff:
+                expired_rows.append((source_path, relative_path))
+        with catalog:
+            catalog.executemany(
+                "UPDATE converted_outputs SET expired = 1 "
+                "WHERE source_path = ? AND relative_path = ?",
+                expired_rows,
+            )
+    finally:
+        catalog.close()
+
+
+def _output_partition_date(relative_path: str) -> date | None:
+    parts = Path(relative_path).parts
+    date_parts = [part[5:] for part in parts if part.startswith("date=")]
+    if len(date_parts) != 1:
+        return None
+    return _partition_date(date_parts[0])
