@@ -1,4 +1,4 @@
-"""Conversion of Zeek conn logs to partitioned Parquet."""
+"""Conversion of Zeek logs to partitioned Parquet."""
 
 from __future__ import annotations
 
@@ -14,48 +14,16 @@ from pathlib import Path
 
 import duckdb
 
-from zeek_hunt.tsv import TsvParseError, iter_tsv_file, read_tsv_header
+from zeek_hunt.schemas import LOG_SCHEMAS, LogColumn
+from zeek_hunt.tsv import TsvHeader, TsvParseError, iter_tsv_file, read_tsv_header
 
 logger = logging.getLogger(__name__)
 
 _CATALOG_NAME = ".zeek-hunt-state.sqlite3"
 _BATCH_SIZE = 5_000
 _UINT64_MAX = (1 << 64) - 1
-
-
-@dataclass(frozen=True)
-class _ConnColumn:
-    name: str
-    zeek_type: str
-    duckdb_type: str
-    required: bool = False
-
-
-_CONN_COLUMNS = (
-    _ConnColumn("ts", "time", "TIMESTAMPTZ", True),
-    _ConnColumn("uid", "string", "VARCHAR", True),
-    _ConnColumn("id.orig_h", "addr", "VARCHAR", True),
-    _ConnColumn("id.orig_p", "port", "USMALLINT", True),
-    _ConnColumn("id.resp_h", "addr", "VARCHAR", True),
-    _ConnColumn("id.resp_p", "port", "USMALLINT", True),
-    _ConnColumn("proto", "enum", "VARCHAR", True),
-    _ConnColumn("service", "set[string]", "VARCHAR[]"),
-    _ConnColumn("duration", "interval", "DOUBLE"),
-    _ConnColumn("orig_bytes", "count", "UBIGINT"),
-    _ConnColumn("resp_bytes", "count", "UBIGINT"),
-    _ConnColumn("conn_state", "string", "VARCHAR", True),
-    _ConnColumn("local_orig", "bool", "BOOLEAN"),
-    _ConnColumn("local_resp", "bool", "BOOLEAN"),
-    _ConnColumn("missed_bytes", "count", "UBIGINT"),
-    _ConnColumn("history", "string", "VARCHAR"),
-    _ConnColumn("orig_pkts", "count", "UBIGINT"),
-    _ConnColumn("orig_ip_bytes", "count", "UBIGINT"),
-    _ConnColumn("resp_pkts", "count", "UBIGINT"),
-    _ConnColumn("resp_ip_bytes", "count", "UBIGINT"),
-    _ConnColumn("tunnel_parents", "set[string]", "VARCHAR[]"),
-)
-_CONN_COLUMN_BY_NAME = {column.name: column for column in _CONN_COLUMNS}
-_CONN_NAMES_SQL = ", ".join(f'"{column.name}"' for column in _CONN_COLUMNS)
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
 @dataclass(frozen=True)
@@ -75,20 +43,44 @@ def convert_conn_file(
     today: date | None = None,
 ) -> ConversionResult:
     """Convert one rotated conn TSV file atomically into Zstandard Parquet."""
+    return convert_log_file(
+        source_path,
+        parquet_dir,
+        "conn",
+        retention_days=retention_days,
+        today=today,
+    )
+
+
+def convert_log_file(
+    source_path: str | Path,
+    parquet_dir: str | Path,
+    log_type: str,
+    *,
+    retention_days: int = 90,
+    today: date | None = None,
+) -> ConversionResult:
+    """Convert one supported Zeek TSV log atomically into Zstandard Parquet."""
     _validate_retention_days(retention_days)
+    if not isinstance(log_type, str) or log_type not in LOG_SCHEMAS:
+        supported = ", ".join(LOG_SCHEMAS)
+        raise ValueError(
+            f"Unsupported Zeek log type {log_type!r}; expected one of: {supported}."
+        )
+    columns = LOG_SCHEMAS[log_type]
     source = Path(source_path).expanduser().resolve(strict=True)
     if not source.is_file():
-        raise ValueError(f"Conn log source is not a file: {source}")
+        raise ValueError(f"Zeek log source is not a file: {source}")
 
     parquet_root = _storage_root(parquet_dir, create=True)
     if source == parquet_root or source.is_relative_to(parquet_root):
-        raise ValueError("Conn log source must not be inside PARQUET_DIR.")
+        raise ValueError("Zeek log source must not be inside PARQUET_DIR.")
     source_stat = source.stat()
     fingerprint = _source_fingerprint(
         source, source_stat.st_size, source_stat.st_mtime_ns
     )
     header = read_tsv_header(source)
-    _validate_conn_header(header)
+    _validate_log_header(header, log_type, columns)
 
     catalog = _open_catalog(parquet_root)
     temporary_outputs: list[tuple[Path, Path]] = []
@@ -111,9 +103,14 @@ def convert_conn_file(
                 ).fetchall()
             )
 
-        if previous is not None and previous[0] == fingerprint and all(
-            expired or _managed_output_path(parquet_root, relative_path).is_file()
-            for relative_path, expired in previous_outputs
+        if (
+            previous is not None
+            and previous[0] == fingerprint
+            and all(
+                expired
+                or _managed_output_path(parquet_root, relative_path).is_file()
+                for relative_path, expired in previous_outputs
+            )
         ):
             skipped = (previous[1], previous[2], previous_outputs)
             catalog.commit()
@@ -123,12 +120,14 @@ def convert_conn_file(
                 os.path.normcase(str(source)).encode("utf-8")
             ).hexdigest()[:16]
             old_paths = {relative_path for relative_path, _ in previous_outputs}
-            rows_written, rejected_lines, temporary_outputs = _stage_conn_file(
+            rows_written, rejected_lines, temporary_outputs = _stage_log_file(
                 source,
                 parquet_root,
                 source_stat.st_size,
                 source_stat.st_mtime_ns,
                 source_key,
+                log_type,
+                columns,
             )
             new_paths = {
                 final.relative_to(parquet_root).as_posix()
@@ -273,21 +272,23 @@ def apply_retention(
     return tuple(removed)
 
 
-def _stage_conn_file(
+def _stage_log_file(
     source: Path,
     parquet_root: Path,
     initial_size: int,
     initial_mtime_ns: int,
     source_key: str,
+    log_type: str,
+    columns: tuple[LogColumn, ...],
 ) -> tuple[int, int, list[tuple[Path, Path]]]:
-    _create_stage_table_sql = ", ".join(
+    create_stage_table_sql = ", ".join(
         f'"{column.name}" {column.duckdb_type}'
         + (" NOT NULL" if column.required else "")
-        for column in _CONN_COLUMNS
+        for column in columns
     )
     insert_sql = (
-        "INSERT INTO conn_rows VALUES ("
-        + ", ".join("?" for _ in range(len(_CONN_COLUMNS) + 2))
+        "INSERT INTO log_rows VALUES ("
+        + ", ".join("?" for _ in range(len(columns) + 2))
         + ")"
     )
     rejected_lines = 0
@@ -305,8 +306,8 @@ def _stage_conn_file(
             connection.execute("SET threads = 2")
             connection.execute("SET TimeZone = 'UTC'")
             connection.execute(
-                "CREATE TABLE conn_rows ("
-                + _create_stage_table_sql
+                "CREATE TABLE log_rows ("
+                + create_stage_table_sql
                 + ', "_partition_date" DATE NOT NULL, "_partition_hour" INTEGER NOT NULL)'
             )
 
@@ -314,7 +315,8 @@ def _stage_conn_file(
                 nonlocal rejected_lines
                 rejected_lines += 1
                 logger.warning(
-                    "Rejected conn record in %s at line %d: %s",
+                    "Rejected %s record in %s at line %d: %s",
+                    log_type,
                     source.name,
                     line_number,
                     error,
@@ -322,11 +324,16 @@ def _stage_conn_file(
 
             for record in iter_tsv_file(source, on_reject=reject_line):
                 try:
-                    values, partition_date, partition_hour = _record_to_values(record)
+                    values, partition_date, partition_hour = _record_to_values(
+                        record, log_type, columns
+                    )
                 except TsvParseError as error:
                     rejected_lines += 1
                     logger.warning(
-                        "Rejected conn record in %s: %s", source.name, error
+                        "Rejected %s record in %s: %s",
+                        log_type,
+                        source.name,
+                        error,
                     )
                     continue
                 batch.append((*values, partition_date, partition_hour))
@@ -345,27 +352,29 @@ def _stage_conn_file(
                 final_stat.st_size != initial_size
                 or final_stat.st_mtime_ns != initial_mtime_ns
             ):
-                raise OSError(f"Conn log changed while being converted: {source}")
+                raise OSError(
+                    f"Zeek {log_type} log changed while being converted: {source}"
+                )
 
             partitions = connection.execute(
                 """
                 SELECT DISTINCT "_partition_date", "_partition_hour"
-                FROM conn_rows
+                FROM log_rows
                 ORDER BY 1, 2
                 """
             ).fetchall()
-            selected_fields = _CONN_NAMES_SQL
+            selected_fields = ", ".join(f'"{column.name}"' for column in columns)
             for partition_date, partition_hour in partitions:
                 output_dir = (
                     parquet_root
-                    / "type=conn"
+                    / f"type={log_type}"
                     / f"date={partition_date.isoformat()}"
                     / f"hour={partition_hour:02d}"
                 )
                 _create_partition_directory(parquet_root, output_dir)
-                final_path = output_dir / f"conn-{source_key}.parquet"
+                final_path = output_dir / f"{log_type}-{source_key}.parquet"
                 with tempfile.NamedTemporaryFile(
-                    prefix=".conn-",
+                    prefix=f".{log_type}-",
                     suffix=".parquet",
                     dir=output_dir,
                     delete=False,
@@ -375,7 +384,7 @@ def _stage_conn_file(
                 temporary_outputs.append((temporary_path, final_path))
                 sql_path = temporary_path.resolve().as_posix().replace("'", "''")
                 copy_sql = (
-                    f"COPY (SELECT {selected_fields} FROM conn_rows "
+                    f"COPY (SELECT {selected_fields} FROM log_rows "
                     'WHERE "_partition_date" = ? AND "_partition_hour" = ?) '
                     f"TO '{sql_path}' (FORMAT PARQUET, COMPRESSION ZSTD)"
                 )
@@ -395,89 +404,134 @@ def _stage_conn_file(
 
 def _record_to_values(
     record: dict[str, object],
+    log_type: str,
+    columns: tuple[LogColumn, ...],
 ) -> tuple[tuple[object, ...], date, int]:
     values: list[object] = []
     partition_date: date | None = None
     partition_hour: int | None = None
 
-    for column in _CONN_COLUMNS:
+    for column in columns:
         value = record.get(column.name)
         if value is None:
             if column.required:
-                raise TsvParseError(f"Required conn field {column.name!r} is unset.")
+                raise TsvParseError(
+                    f"Required {log_type} field {column.name!r} is unset."
+                )
             values.append(None)
             continue
 
-        if column.zeek_type == "time":
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise TsvParseError("Invalid conn timestamp.")
-            try:
-                timestamp = datetime.fromtimestamp(float(value), timezone.utc)
-            except (OverflowError, OSError, ValueError) as error:
-                raise TsvParseError("Invalid conn timestamp.") from error
-            partition_date = timestamp.date()
-            partition_hour = timestamp.hour
-            values.append(timestamp)
-        elif column.zeek_type == "port":
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not 0 <= value <= 65_535
-            ):
-                raise TsvParseError(f"Invalid port in conn field {column.name!r}.")
-            values.append(value)
-        elif column.zeek_type == "count":
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not 0 <= value <= _UINT64_MAX
-            ):
-                raise TsvParseError(f"Invalid count in conn field {column.name!r}.")
-            values.append(value)
-        elif column.zeek_type == "interval":
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise TsvParseError(f"Invalid interval in conn field {column.name!r}.")
-            values.append(float(value))
-        elif column.zeek_type == "bool":
-            if not isinstance(value, bool):
-                raise TsvParseError(f"Invalid boolean in conn field {column.name!r}.")
-            values.append(value)
-        elif column.zeek_type == "set[string]":
-            if not isinstance(value, list) or any(
-                not isinstance(item, str) for item in value
-            ):
-                raise TsvParseError(f"Invalid set in conn field {column.name!r}.")
-            values.append(value)
-        elif not isinstance(value, str):
-            raise TsvParseError(f"Invalid text in conn field {column.name!r}.")
-        else:
-            values.append(value)
+        converted = _convert_column_value(value, column, log_type)
+        if column.name == "ts":
+            if not isinstance(converted, datetime):
+                raise TsvParseError(f"Invalid {log_type} timestamp.")
+            partition_date = converted.date()
+            partition_hour = converted.hour
+        values.append(converted)
 
     if partition_date is None or partition_hour is None:
-        raise TsvParseError("Conn record is missing its timestamp.")
+        raise TsvParseError(f"{log_type} record is missing its timestamp.")
     return tuple(values), partition_date, partition_hour
 
 
-def _validate_conn_header(header: TsvHeader) -> None:
+def _convert_column_value(value: object, column: LogColumn, log_type: str) -> object:
+    collection = column.zeek_type.partition("[")
+    if collection[1]:
+        collection_kind, _, item_type = column.zeek_type.partition("[")
+        item_type = item_type[:-1]
+        if collection_kind not in {"set", "vector"} or not isinstance(value, list):
+            raise TsvParseError(
+                f"Invalid {collection_kind} in {log_type} field {column.name!r}."
+            )
+        return [
+            _convert_scalar(item, item_type, column.name, log_type)
+            for item in value
+        ]
+    return _convert_scalar(value, column.zeek_type, column.name, log_type)
+
+
+def _convert_scalar(
+    value: object, zeek_type: str, field_name: str, log_type: str
+) -> object:
+    if zeek_type == "time":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TsvParseError(f"Invalid time in {log_type} field {field_name!r}.")
+        try:
+            return datetime.fromtimestamp(float(value), timezone.utc)
+        except (OverflowError, OSError, ValueError) as error:
+            raise TsvParseError(
+                f"Invalid time in {log_type} field {field_name!r}."
+            ) from error
+    if zeek_type == "port":
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= 65_535
+        ):
+            raise TsvParseError(f"Invalid port in {log_type} field {field_name!r}.")
+        return value
+    if zeek_type == "count":
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= _UINT64_MAX
+        ):
+            raise TsvParseError(f"Invalid count in {log_type} field {field_name!r}.")
+        return value
+    if zeek_type == "int":
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not _INT64_MIN <= value <= _INT64_MAX
+        ):
+            raise TsvParseError(f"Invalid integer in {log_type} field {field_name!r}.")
+        return value
+    if zeek_type in {"interval", "double"}:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TsvParseError(f"Invalid number in {log_type} field {field_name!r}.")
+        return float(value)
+    if zeek_type == "bool":
+        if not isinstance(value, bool):
+            raise TsvParseError(f"Invalid boolean in {log_type} field {field_name!r}.")
+        return value
+    if zeek_type in {"addr", "enum", "string", "subnet"}:
+        if not isinstance(value, str):
+            raise TsvParseError(f"Invalid text in {log_type} field {field_name!r}.")
+        return value
+    raise TsvParseError(f"Unsupported schema type {zeek_type!r} for {field_name!r}.")
+
+
+def _validate_log_header(
+    header: TsvHeader, log_type: str, columns: tuple[LogColumn, ...]
+) -> None:
+    if log_type != "conn" and header.path is None:
+        raise TsvParseError(f"{log_type} header is missing the #path directive.")
+    if header.path is not None and header.path != log_type:
+        raise TsvParseError(
+            f"Zeek log path {header.path!r} does not match requested type {log_type!r}."
+        )
     header_types = dict(zip(header.fields, header.types))
-    required = {column.name for column in _CONN_COLUMNS if column.required}
+    column_by_name = {column.name: column for column in columns}
+    required = {column.name for column in columns if column.required}
     missing = sorted(required - header_types.keys())
-    unknown = sorted(header_types.keys() - _CONN_COLUMN_BY_NAME.keys())
+    unknown = sorted(header_types.keys() - column_by_name.keys())
     if missing:
         raise TsvParseError(
-            f"Conn header is missing required fields: {', '.join(missing)}."
+            f"{log_type} header is missing required fields: {', '.join(missing)}."
         )
     if unknown:
-        raise TsvParseError(f"Conn header has unsupported fields: {', '.join(unknown)}.")
+        raise TsvParseError(
+            f"{log_type} header has unsupported fields: {', '.join(unknown)}."
+        )
     mismatched = [
         f"{column.name} (expected {column.zeek_type}, got {header_types[column.name]})"
-        for column in _CONN_COLUMNS
+        for column in columns
         if column.name in header_types
         and header_types[column.name] != column.zeek_type
     ]
     if mismatched:
         raise TsvParseError(
-            "Conn header field types do not match the fixed schema: "
+            f"{log_type} header field types do not match the fixed schema: "
             + ", ".join(mismatched)
             + "."
         )

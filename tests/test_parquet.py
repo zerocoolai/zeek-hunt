@@ -9,7 +9,8 @@ from pathlib import Path
 
 import duckdb
 
-from zeek_hunt.parquet import apply_retention, convert_conn_file
+from zeek_hunt.parquet import apply_retention, convert_conn_file, convert_log_file
+from zeek_hunt.schemas import LOG_SCHEMAS
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "logs"
@@ -189,6 +190,151 @@ class ConnParquetTests(unittest.TestCase):
             self.assertTrue(rerun.skipped)
             self.assertEqual(rerun.rows_written, 2)
             self.assertEqual(rerun.output_files, ())
+
+
+class LogTypeParquetTests(unittest.TestCase):
+    @staticmethod
+    def _value(zeek_type: str) -> str:
+        if zeek_type.startswith(("set[", "vector[")):
+            item_type = zeek_type[zeek_type.index("[") + 1 : -1]
+            return ",".join(LogTypeParquetTests._value(item_type) for _ in range(2))
+        return {
+            "addr": "192.0.2.23",
+            "bool": "T",
+            "count": "123",
+            "double": "1.25",
+            "enum": "synthetic",
+            "int": "-12",
+            "interval": "1.25",
+            "port": "443",
+            "string": "synthetic",
+            "subnet": "192.0.2.0/24",
+            "time": "1767225600.125000",
+        }[zeek_type]
+
+    @classmethod
+    def _content(cls, log_type: str) -> str:
+        columns = LOG_SCHEMAS[log_type]
+        fields = "\t".join(column.name for column in columns)
+        types = "\t".join(column.zeek_type for column in columns)
+        values = "\t".join(cls._value(column.zeek_type) for column in columns)
+        return (
+            "#separator \\x09\n"
+            "#set_separator\t,\n"
+            "#empty_field\t(empty)\n"
+            "#unset_field\t-\n"
+            f"#path\t{log_type}\n"
+            f"#fields\t{fields}\n"
+            f"#types\t{types}\n"
+            f"{values}\n"
+        )
+
+    def test_converts_each_fixed_log_schema_with_typed_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            parquet_dir = root / "parquet"
+            for log_type, columns in LOG_SCHEMAS.items():
+                with self.subTest(log_type=log_type):
+                    suffix = ".log.gz" if log_type == "dns" else ".log"
+                    source = root / f"{log_type}{suffix}"
+                    content = self._content(log_type)
+                    if source.suffix == ".gz":
+                        with gzip.open(source, "wt", encoding="utf-8") as log_file:
+                            log_file.write(content)
+                    else:
+                        source.write_text(content, encoding="utf-8")
+
+                    result = convert_log_file(
+                        source, parquet_dir, log_type, today=date(2026, 1, 2)
+                    )
+
+                    self.assertEqual(result.rows_written, 1)
+                    self.assertEqual(result.rejected_lines, 0)
+                    self.assertEqual(len(result.output_files), 1)
+                    output = result.output_files[0]
+                    self.assertEqual(
+                        output.relative_to(parquet_dir).parts[:3],
+                        (
+                            f"type={log_type}",
+                            "date=2026-01-01",
+                            "hour=00",
+                        ),
+                    )
+                    connection = duckdb.connect()
+                    try:
+                        row = connection.execute(
+                            "SELECT epoch_us(ts) FROM read_parquet(?)", [str(output)]
+                        ).fetchone()
+                        names = [
+                            description[0]
+                            for description in connection.execute(
+                                "SELECT * FROM read_parquet(?) LIMIT 0", [str(output)]
+                            ).description
+                        ]
+                    finally:
+                        connection.close()
+
+                    self.assertEqual(row, (1_767_225_600_125_000,))
+                    self.assertEqual(
+                        set(names),
+                        {column.name for column in columns} | {"type", "date", "hour"},
+                    )
+
+    def test_preserves_dns_arrays_and_rejects_custom_columns(self) -> None:
+        content = self._content("dns")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "dns.log"
+            source.write_text(content, encoding="utf-8")
+            output = convert_log_file(
+                source, root / "parquet", "dns", today=date(2026, 1, 2)
+            ).output_files[0]
+            connection = duckdb.connect()
+            try:
+                values = connection.execute(
+                    "SELECT answers, TTLs FROM read_parquet(?)", [str(output)]
+                ).fetchone()
+            finally:
+                connection.close()
+            self.assertEqual(values, (["synthetic", "synthetic"], [1.25, 1.25]))
+
+            mismatched_types = content.replace("#types\ttime", "#types\tstring", 1)
+            source.write_text(mismatched_types, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "field types do not match"):
+                convert_log_file(
+                    source, root / "parquet", "dns", today=date(2026, 1, 2)
+                )
+
+            changed_content = content.replace(
+                "#fields\t", "#fields\tcustom_value\t"
+            ).replace(
+                "#types\t", "#types\tstring\t"
+            )
+            source.write_text(changed_content, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unsupported fields"):
+                convert_log_file(
+                    source, root / "parquet", "dns", today=date(2026, 1, 2)
+                )
+
+    def test_rejects_a_log_path_that_does_not_match_the_requested_type(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "dns.log"
+            source.write_text(
+                self._content("dns").replace("#path\tdns", "#path\tconn"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "does not match requested type"):
+                convert_log_file(source, root / "parquet", "dns")
+
+    def test_requires_path_directive_for_non_conn_logs(self) -> None:
+        content = self._content("dns").replace("#path\tdns\n", "")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "dns.log"
+            source.write_text(content, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing the #path directive"):
+                convert_log_file(source, root / "parquet", "dns")
 
 
 if __name__ == "__main__":

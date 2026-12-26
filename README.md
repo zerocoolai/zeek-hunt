@@ -2,7 +2,7 @@
 
 Zeek Hunt is a Python rewrite for converting Zeek TSV logs to Parquet and running bounded threat hunts. The original TypeScript project is preserved as a reference under [`upstream/`](./upstream/); the root [`LICENSE`](./LICENSE) remains in place.
 
-This repository is an incremental rewrite. It provides configuration loading, a streaming Zeek TSV parser, and a conn-log-to-Parquet writer. Query, MCP, and hunt functionality is planned for later rollout chunks.
+This repository is an incremental rewrite. It provides configuration loading, a streaming Zeek TSV parser, and conversion of supported Zeek logs to Parquet. Query, MCP, and hunt functionality is planned for later rollout chunks.
 
 ## Requirements
 
@@ -54,25 +54,30 @@ for record in iter_tsv_file("/opt/zeek/logs/conn.log"):
 
 Malformed headers or records raise `TsvParseError`; record errors include the source line number. `parse_tsv_content` is available for small in-memory inputs and tests.
 
-## Converting conn logs
+## Converting Zeek logs
 
-Convert a rotated conn TSV file to Zstandard-compressed Parquet using the configured Parquet directory. The writer stores the standard fixed conn schema, partitions by UTC event date and hour under `type=conn/date=YYYY-MM-DD/hour=HH`, tracks source files in a local SQLite catalog for safe reruns, and applies the configured retention period. Unsupported conn columns fail explicitly rather than being silently dropped; rejected records are counted and logged. Zeek source logs are never changed.
+`convert_log_file` converts one rotated TSV or gzip-compressed Zeek log to Zstandard-compressed Parquet. Supported types are `conn`, `dns`, `http`, `ssl`, `files`, `smb_mapping`, `smb_files`, `rdp`, `dhcp`, `ssh`, `kerberos`, `ntlm`, `dce_rpc`, `notice`, and `software`.
+
+Each type has a fixed schema based on the standard Zeek 9.0 base logs. Optional fields absent from a particular input are written as NULL. Unsupported/custom columns, missing `#path` directives (except for conn), and mismatched `#path` values fail explicitly instead of silently dropping or misclassifying data; rejected rows are counted and logged. Output is partitioned by UTC event date and hour under `type=<log>/date=YYYY-MM-DD/hour=HH`. A local SQLite catalog supports safe reruns, and the configured retention period is applied after conversion. Zeek source logs are never changed.
 
 ```python
 from pathlib import Path
 
 from zeek_hunt.config import load_config
-from zeek_hunt.parquet import convert_conn_file
+from zeek_hunt.parquet import convert_log_file
 
 config = load_config()
-source = Path(config.zeek_log_dir) / "conn.log.1.gz"
-result = convert_conn_file(
+source = Path(config.zeek_log_dir) / "dns.log.1.gz"
+result = convert_log_file(
     source,
     config.parquet_dir,
+    "dns",
     retention_days=config.retention_days,
 )
 print(result.rows_written, result.rejected_lines, result.skipped)
 ```
+
+`convert_conn_file` remains available as a convenience wrapper for conn logs.
 
 ## Tests
 
