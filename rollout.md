@@ -11,10 +11,11 @@ One chunk per session, each on its own branch. Merge to main by pull request bef
 - [x] 6. MCP server with search_logs, hashed tokens, audit log
 - [x] 7. HTTPS proxy template, certificate issue/renew tooling, and client setup instructions
 - [x] 8. Offline package, hash-verified wheels, atomic install/upgrade/rollback, and guarded uninstall/purge
-- [ ] 9. Conversion timer, resource limits, size test, backfill
+- [x] 9. Hourly conversion timer, 2-core/8-GB limits, 20-GB/day synthetic capacity test, bounded backfill, and disk reserve
 
-Validate Ubuntu permissions, Nginx configuration, and live Claude Code/VS Code
-Copilot connections after Chunk 9, before release deployment.
+Validate Ubuntu permissions, conversion timer/service behavior, Nginx
+configuration, and live Claude Code/VS Code Copilot connections after Chunk 9,
+before release deployment.
 
 ## Release 2: hunts and daily report
 - [ ] 10. Hunt framework, thresholds, allowlist

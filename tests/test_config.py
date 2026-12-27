@@ -23,6 +23,42 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual(config.zeek_log_dir, Path("/sensor/logs"))
         self.assertEqual(config.parquet_dir, Path("/data/parquet"))
         self.assertEqual(config.retention_days, 90)
+        self.assertEqual(config.min_free_disk_percent, 10)
+
+    def test_loads_configurable_free_disk_reserve(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.toml"
+            config_path.write_text(
+                '[paths]\n'
+                'zeek_log_dir = "/sensor/logs"\n'
+                'parquet_dir = "/data/parquet"\n'
+                '[storage]\n'
+                'min_free_percent = 15\n',
+                encoding="utf-8",
+            )
+
+            from_file = load_config(config_path, environ={})
+            from_environment = load_config(
+                config_path,
+                environ={
+                    "MIN_FREE_DISK_PERCENT": "20",
+                },
+            )
+
+        self.assertEqual(from_file.min_free_disk_percent, 15)
+        self.assertEqual(from_environment.min_free_disk_percent, 20)
+
+    def test_rejects_invalid_free_disk_reserve(self) -> None:
+        for value in ("0", "91", "ten"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "1 to 90"):
+                    load_config(
+                        environ={
+                            "ZEEK_LOG_DIR": "/sensor/logs",
+                            "PARQUET_DIR": "/data/parquet",
+                            "MIN_FREE_DISK_PERCENT": value,
+                        }
+                    )
 
     def test_environment_overrides_file_values(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -6,10 +6,17 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import duckdb
 
-from zeek_hunt.parquet import apply_retention, convert_conn_file, convert_log_file
+from zeek_hunt.parquet import (
+    DiskSpaceError,
+    apply_retention,
+    convert_conn_file,
+    convert_log_file,
+)
 from zeek_hunt.schemas import LOG_SCHEMAS
 
 
@@ -17,6 +24,53 @@ FIXTURES = Path(__file__).parent / "fixtures" / "logs"
 
 
 class ConnParquetTests(unittest.TestCase):
+    def test_conversion_stops_before_writing_below_free_space_reserve(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "conn.log.1"
+            shutil.copyfile(FIXTURES / "conn.tsv", source)
+            parquet_dir = root / "parquet"
+
+            with patch(
+                "zeek_hunt.parquet.shutil.disk_usage",
+                return_value=SimpleNamespace(free=99),
+            ):
+                with self.assertRaises(DiskSpaceError):
+                    convert_conn_file(
+                        source, parquet_dir, minimum_free_bytes=100
+                    )
+
+            self.assertFalse(list(parquet_dir.rglob("*.parquet")))
+
+    def test_frees_staged_data_if_reserve_is_reached_during_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "conn.log.1"
+            shutil.copyfile(FIXTURES / "conn.tsv", source)
+            parquet_dir = root / "parquet"
+            disk_state = [
+                SimpleNamespace(free=1000),
+                SimpleNamespace(free=99),
+            ]
+
+            with patch(
+                "zeek_hunt.parquet.shutil.disk_usage",
+                side_effect=disk_state,
+            ):
+                with self.assertRaises(DiskSpaceError):
+                    convert_conn_file(
+                        source, parquet_dir, minimum_free_bytes=100
+                    )
+
+            self.assertFalse(list(parquet_dir.rglob("*.parquet")))
+            self.assertFalse(list(parquet_dir.glob(".zeek-hunt-stage-*")))
+
+    def test_rejects_invalid_free_space_reserve(self) -> None:
+        for value in (0, -1, True):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    convert_conn_file("missing.log", ".", minimum_free_bytes=value)
+
     def test_writes_typed_zstd_parquet_with_utc_partitions(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

@@ -8,6 +8,12 @@ import sys
 from collections.abc import Sequence
 
 from zeek_hunt.config import AppConfig, load_config
+from zeek_hunt.conversion import (
+    ConversionSummary,
+    backfill_logs,
+    convert_recent_logs,
+)
+from zeek_hunt.schemas import LOG_SCHEMAS
 from zeek_hunt.server import create_mcp_server, run_http_server
 from zeek_hunt.tokens import TokenStore
 
@@ -40,6 +46,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="stdio for local clients or authenticated loopback HTTP.",
     )
 
+    convert_command = commands.add_parser(
+        "convert", help="Convert recently rotated Zeek logs."
+    )
+    convert_command.add_argument(
+        "--lookback-hours",
+        type=int,
+        default=2,
+        help="Include logs opened within this many hours (default: 2).",
+    )
+    convert_command.add_argument(
+        "--log-type",
+        action="append",
+        choices=tuple(LOG_SCHEMAS),
+        help="Convert only this log type; may be specified multiple times.",
+    )
+
+    backfill_command = commands.add_parser(
+        "backfill", help="Backfill older rotated Zeek logs."
+    )
+    backfill_command.add_argument(
+        "--days",
+        type=int,
+        default=1,
+        help="Backfill this many recent days (default: 1; maximum: retention).",
+    )
+    backfill_command.add_argument(
+        "--log-type",
+        action="append",
+        choices=tuple(LOG_SCHEMAS),
+        help="Convert only this log type; may be specified multiple times.",
+    )
+
     arguments = parser.parse_args(argv)
     try:
         config = load_config(arguments.config_path)
@@ -47,11 +85,70 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _manage_tokens(arguments, config)
         if arguments.command == "serve":
             return _serve(config, arguments.transport)
+        if arguments.command == "convert":
+            summary = convert_recent_logs(
+                config.zeek_log_dir,
+                config.parquet_dir,
+                retention_days=config.retention_days,
+                min_free_disk_percent=config.min_free_disk_percent,
+                lookback_hours=arguments.lookback_hours,
+                log_types=tuple(arguments.log_type) if arguments.log_type else None,
+            )
+            return _report_conversion(summary, "recent conversion")
+        if arguments.command == "backfill":
+            summary = backfill_logs(
+                config.zeek_log_dir,
+                config.parquet_dir,
+                days=arguments.days,
+                retention_days=config.retention_days,
+                min_free_disk_percent=config.min_free_disk_percent,
+                log_types=tuple(arguments.log_type) if arguments.log_type else None,
+            )
+            return _report_conversion(summary, f"{arguments.days}-day backfill")
         parser.error(f"Unknown command: {arguments.command}")
     except (OSError, ValueError, sqlite3.Error, ImportError, RuntimeError) as error:
         print(f"zeek-hunt: {error}", file=sys.stderr)
         return 1
     return 0
+
+
+def _report_conversion(summary: ConversionSummary, label: str) -> int:
+    print(f"Zeek Hunt {label}:")
+    print(
+        f"  sources={summary.sources_seen} converted={summary.converted} "
+        f"skipped={summary.skipped} rows={summary.rows_written} "
+        f"rejected={summary.rejected_lines}"
+    )
+    print(
+        f"  input_bytes={summary.source_bytes} "
+        f"parquet_bytes={summary.parquet_bytes} "
+        f"free_disk_bytes={summary.free_disk_bytes} "
+        f"minimum_free_bytes={summary.minimum_free_bytes}"
+    )
+    if summary.missing_log_types:
+        print(
+            "  no rotated logs found for: "
+            + ", ".join(summary.missing_log_types)
+        )
+    if summary.backlog_files:
+        print(
+            f"  {summary.backlog_files} older source(s) remain; "
+            "use backfill --days N to process an explicit larger window."
+        )
+    if summary.projected_parquet_bytes is not None:
+        print(
+            "  projected_parquet_bytes_at_retention="
+            f"{summary.projected_parquet_bytes}"
+        )
+    for issue in summary.issues:
+        print(f"  error: {issue.source}: {issue.message}", file=sys.stderr)
+    if summary.stopped_for_disk:
+        print(
+            "zeek-hunt: conversion stopped to preserve the configured free-space reserve.",
+            file=sys.stderr,
+        )
+        return 1
+    return 1 if summary.issues else 0
 
 
 def _manage_tokens(arguments: argparse.Namespace, config: AppConfig) -> int:

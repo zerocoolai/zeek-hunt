@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly conversion of rotated Zeek logs
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5m
+Unit=zeek-hunt-convert.service
+
+[Install]
+WantedBy=timers.target

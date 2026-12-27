@@ -22,11 +22,17 @@ class AppConfig:
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 3141
     public_url: str | None = None
+    min_free_disk_percent: int = 10
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mcp_host", _loopback_host(self.mcp_host))
         object.__setattr__(self, "mcp_port", _positive_port(self.mcp_port))
         object.__setattr__(self, "public_url", _https_public_url(self.public_url))
+        object.__setattr__(
+            self,
+            "min_free_disk_percent",
+            _positive_percent(self.min_free_disk_percent),
+        )
 
 
 def load_config(
@@ -79,6 +85,12 @@ def load_config(
         raise ValueError("RETENTION_DAYS must be a positive integer.")
     if retention_days < 1:
         raise ValueError("RETENTION_DAYS must be a positive integer.")
+    min_free_disk_percent = _positive_percent(
+        env.get(
+            "MIN_FREE_DISK_PERCENT",
+            storage.get("min_free_percent", 10),
+        )
+    )
 
     token_store_path = _optional_path(
         env.get("ZEEK_HUNT_TOKEN_FILE", security.get("token_file")),
@@ -101,6 +113,7 @@ def load_config(
         mcp_host=mcp_host,
         mcp_port=mcp_port,
         public_url=public_url,
+        min_free_disk_percent=min_free_disk_percent,
     )
 
 
@@ -158,6 +171,20 @@ def _positive_port(value: Any) -> int:
     if not 1 <= port <= 65_535:
         raise ValueError("server.port must be an integer from 1 to 65535.")
     return port
+
+
+def _positive_percent(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("storage.min_free_percent must be an integer from 1 to 90.")
+    if isinstance(value, int):
+        percent = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().isdecimal():
+        percent = int(value.strip())
+    else:
+        raise ValueError("storage.min_free_percent must be an integer from 1 to 90.")
+    if not 1 <= percent <= 90:
+        raise ValueError("storage.min_free_percent must be an integer from 1 to 90.")
+    return percent
 
 
 def _https_public_url(value: Any) -> str | None:

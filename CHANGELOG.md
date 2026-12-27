@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added hourly rotated-log conversion, a configurable filesystem free-space reserve, projected one-day-default backfill, 20 GB/day synthetic capacity testing, and systemd CPU/memory limits.
 - Added versioned, platform-matched offline package bundles with pinned and SHA-256-verified dependency wheels, checksum verification, atomic version switching and rollback, systemd installation, and data-preserving uninstall with explicit guarded purge.
 - Added an Nginx HTTPS reverse-proxy template and self-signed certificate issue/renew script, plus public HTTPS origin validation for proxy Host and Origin checks.
 - Documented certificate trust and remote MCP setup for Claude Code and VS Code Copilot.

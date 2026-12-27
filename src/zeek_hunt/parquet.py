@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _CATALOG_NAME = ".zeek-hunt-state.sqlite3"
 _BATCH_SIZE = 5_000
+_INSERT_BATCH_SIZE = 250
 _UINT64_MAX = (1 << 64) - 1
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
@@ -35,12 +36,17 @@ class ConversionResult:
     output_files: tuple[Path, ...]
 
 
+class DiskSpaceError(OSError):
+    """Raised before conversion consumes the configured disk reserve."""
+
+
 def convert_conn_file(
     source_path: str | Path,
     parquet_dir: str | Path,
     *,
     retention_days: int = 90,
     today: date | None = None,
+    minimum_free_bytes: int | None = None,
 ) -> ConversionResult:
     """Convert one rotated conn TSV file atomically into Zstandard Parquet."""
     return convert_log_file(
@@ -49,6 +55,7 @@ def convert_conn_file(
         "conn",
         retention_days=retention_days,
         today=today,
+        minimum_free_bytes=minimum_free_bytes,
     )
 
 
@@ -59,9 +66,11 @@ def convert_log_file(
     *,
     retention_days: int = 90,
     today: date | None = None,
+    minimum_free_bytes: int | None = None,
 ) -> ConversionResult:
     """Convert one supported Zeek TSV log atomically into Zstandard Parquet."""
     _validate_retention_days(retention_days)
+    _validate_minimum_free_bytes(minimum_free_bytes)
     if not isinstance(log_type, str) or log_type not in LOG_SCHEMAS:
         supported = ", ".join(LOG_SCHEMAS)
         raise ValueError(
@@ -75,6 +84,7 @@ def convert_log_file(
     parquet_root = _storage_root(parquet_dir, create=True)
     if source == parquet_root or source.is_relative_to(parquet_root):
         raise ValueError("Zeek log source must not be inside PARQUET_DIR.")
+    _check_minimum_free_space(parquet_root, minimum_free_bytes)
     source_stat = source.stat()
     fingerprint = _source_fingerprint(
         source, source_stat.st_size, source_stat.st_mtime_ns
@@ -128,6 +138,7 @@ def convert_log_file(
                 source_key,
                 log_type,
                 columns,
+                minimum_free_bytes,
             )
             new_paths = {
                 final.relative_to(parquet_root).as_posix()
@@ -280,17 +291,14 @@ def _stage_log_file(
     source_key: str,
     log_type: str,
     columns: tuple[LogColumn, ...],
+    minimum_free_bytes: int | None,
 ) -> tuple[int, int, list[tuple[Path, Path]]]:
     create_stage_table_sql = ", ".join(
         f'"{column.name}" {column.duckdb_type}'
         + (" NOT NULL" if column.required else "")
         for column in columns
     )
-    insert_sql = (
-        "INSERT INTO log_rows VALUES ("
-        + ", ".join("?" for _ in range(len(columns) + 2))
-        + ")"
-    )
+    row_width = len(columns) + 2
     rejected_lines = 0
     rows_written = 0
     batch: list[tuple[object, ...]] = []
@@ -338,14 +346,16 @@ def _stage_log_file(
                     continue
                 batch.append((*values, partition_date, partition_hour))
                 if len(batch) >= _BATCH_SIZE:
-                    connection.executemany(insert_sql, batch)
+                    _insert_staged_rows(connection, batch, row_width)
                     rows_written += len(batch)
                     batch.clear()
+                    _check_minimum_free_space(parquet_root, minimum_free_bytes)
 
             if batch:
-                connection.executemany(insert_sql, batch)
+                _insert_staged_rows(connection, batch, row_width)
                 rows_written += len(batch)
                 batch.clear()
+                _check_minimum_free_space(parquet_root, minimum_free_bytes)
 
             final_stat = source.stat()
             if (
@@ -365,6 +375,7 @@ def _stage_log_file(
             ).fetchall()
             selected_fields = ", ".join(f'"{column.name}"' for column in columns)
             for partition_date, partition_hour in partitions:
+                _check_minimum_free_space(parquet_root, minimum_free_bytes)
                 output_dir = (
                     parquet_root
                     / f"type={log_type}"
@@ -389,6 +400,7 @@ def _stage_log_file(
                     f"TO '{sql_path}' (FORMAT PARQUET, COMPRESSION ZSTD)"
                 )
                 connection.execute(copy_sql, [partition_date, partition_hour])
+                _check_minimum_free_space(parquet_root, minimum_free_bytes)
             connection.close()
             completed = True
         finally:
@@ -400,6 +412,21 @@ def _stage_log_file(
                         temporary.unlink(missing_ok=True)
 
     return rows_written, rejected_lines, temporary_outputs
+
+
+def _insert_staged_rows(
+    connection: duckdb.DuckDBPyConnection,
+    rows: list[tuple[object, ...]],
+    row_width: int,
+) -> None:
+    row_placeholders = "(" + ", ".join("?" for _ in range(row_width)) + ")"
+    for offset in range(0, len(rows), _INSERT_BATCH_SIZE):
+        batch = rows[offset : offset + _INSERT_BATCH_SIZE]
+        sql = "INSERT INTO log_rows VALUES " + ", ".join(
+            row_placeholders for _ in batch
+        )
+        parameters = [value for row in batch for value in row]
+        connection.execute(sql, parameters)
 
 
 def _record_to_values(
@@ -617,6 +644,29 @@ def _validate_retention_days(retention_days: int) -> None:
         or retention_days < 1
     ):
         raise ValueError("retention_days must be a positive integer.")
+
+
+def _validate_minimum_free_bytes(minimum_free_bytes: int | None) -> None:
+    if minimum_free_bytes is not None and (
+        isinstance(minimum_free_bytes, bool)
+        or not isinstance(minimum_free_bytes, int)
+        or minimum_free_bytes < 1
+    ):
+        raise ValueError("minimum_free_bytes must be a positive integer.")
+
+
+def _check_minimum_free_space(
+    parquet_root: Path,
+    minimum_free_bytes: int | None,
+) -> None:
+    if minimum_free_bytes is None:
+        return
+    free_bytes = shutil.disk_usage(parquet_root).free
+    if free_bytes < minimum_free_bytes:
+        raise DiskSpaceError(
+            "Stopping conversion to preserve disk space: "
+            f"{free_bytes} bytes free, {minimum_free_bytes} bytes required."
+        )
 
 
 def _partition_date(value: str) -> date | None:
