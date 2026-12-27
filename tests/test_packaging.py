@@ -87,6 +87,9 @@ class PackagingLifecycleTests(unittest.TestCase):
                 (bundle / "requirements-hashed.txt").is_file(),
                 f"Unexpected bundle contents: {[item.name for item in bundle.iterdir()]}",
             )
+            self.assertTrue(
+                (bundle / "scripts" / "render_systemd_units.py").is_file()
+            )
             self.assertTrue(any((bundle / "wheels").glob("*.whl")))
             for unit_name in (
                 "zeek-hunt.service",

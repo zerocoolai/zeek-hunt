@@ -305,10 +305,17 @@ if [[ "$no_service" != true ]]; then
             exit 1
         fi
     done
+    rendered_units_dir=$(mktemp -d "${TMPDIR:-/tmp}/zeek-hunt-units.XXXXXXXX")
+    trap 'rm -rf "$rendered_units_dir"' EXIT
+    "$python" "$bundle_root/scripts/render_systemd_units.py" \
+        --template-dir "$bundle_root/deploy/systemd" \
+        --output-dir "$rendered_units_dir" \
+        --install-root "$install_root" \
+        --state-dir "$state_dir"
     install -o root -g root -m 0644 \
-        "$bundle_root/deploy/systemd/zeek-hunt.service" "$service_unit"
+        "$rendered_units_dir/zeek-hunt.service" "$service_unit"
     install -o root -g root -m 0644 \
-        "$bundle_root/deploy/systemd/zeek-hunt-convert.service" "$convert_service_unit"
+        "$rendered_units_dir/zeek-hunt-convert.service" "$convert_service_unit"
     install -o root -g root -m 0644 \
         "$bundle_root/deploy/systemd/zeek-hunt-convert.timer" "$convert_timer_unit"
     systemctl daemon-reload

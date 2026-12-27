@@ -75,6 +75,10 @@ database is created by the token command with restrictive permissions. The
 account and group are retained on uninstall so preserved files remain
 accessible after a reinstall.
 
+The installer renders absolute `WorkingDirectory` and executable paths into
+the systemd service units from the selected install root and state directory.
+Reinstalling regenerates those paths from the installer options.
+
 The regular installer enables the hourly conversion timer automatically. With
 `--defer-service`, enable it after configuring paths and permissions as shown
 above. The conversion job and MCP service are each limited by systemd to two
