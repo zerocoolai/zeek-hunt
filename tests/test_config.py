@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from zeek_hunt.config import load_config
+from zeek_hunt.config import AppConfig, load_config
 
 
 class LoadConfigTests(unittest.TestCase):
@@ -48,6 +48,95 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual(config.zeek_log_dir, Path("/override/logs"))
         self.assertEqual(config.parquet_dir, Path("/override/parquet"))
         self.assertEqual(config.retention_days, 30)
+
+    def test_loads_mcp_security_and_audit_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.toml"
+            config_path.write_text(
+                '[paths]\n'
+                'zeek_log_dir = "/sensor/logs"\n'
+                'parquet_dir = "/data/parquet"\n'
+                '[security]\n'
+                'token_file = "/etc/zeek-hunt/tokens.sqlite3"\n'
+                '[audit]\n'
+                'log_file = "/var/log/zeek-hunt/audit.jsonl"\n'
+                '[server]\n'
+                'host = "::1"\n'
+                'port = 3142\n',
+                encoding="utf-8",
+            )
+
+            config = load_config(config_path, environ={})
+
+        self.assertEqual(
+            config.token_store_path,
+            Path("/etc/zeek-hunt/tokens.sqlite3"),
+        )
+        self.assertEqual(
+            config.audit_log_path,
+            Path("/var/log/zeek-hunt/audit.jsonl"),
+        )
+        self.assertEqual(config.mcp_host, "::1")
+        self.assertEqual(config.mcp_port, 3142)
+
+    def test_mcp_environment_settings_override_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.toml"
+            config_path.write_text(
+                '[paths]\n'
+                'zeek_log_dir = "/sensor/logs"\n'
+                'parquet_dir = "/data/parquet"\n'
+                '[security]\n'
+                'token_file = "/etc/zeek-hunt/tokens.sqlite3"\n'
+                '[audit]\n'
+                'log_file = "/var/log/zeek-hunt/audit.jsonl"\n'
+                '[server]\n'
+                'host = "localhost"\n'
+                'port = 3141\n',
+                encoding="utf-8",
+            )
+
+            config = load_config(
+                config_path,
+                environ={
+                    "ZEEK_HUNT_TOKEN_FILE": "/tmp/test-tokens.sqlite3",
+                    "ZEEK_HUNT_AUDIT_LOG": "/tmp/test-audit.jsonl",
+                    "ZEEK_HUNT_HOST": "127.0.0.1",
+                    "ZEEK_HUNT_PORT": "4433",
+                },
+            )
+
+        self.assertEqual(config.token_store_path, Path("/tmp/test-tokens.sqlite3"))
+        self.assertEqual(config.audit_log_path, Path("/tmp/test-audit.jsonl"))
+        self.assertEqual(config.mcp_host, "127.0.0.1")
+        self.assertEqual(config.mcp_port, 4433)
+
+    def test_rejects_non_loopback_server_host_and_invalid_port(self) -> None:
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            load_config(
+                environ={
+                    "ZEEK_LOG_DIR": "/sensor/logs",
+                    "PARQUET_DIR": "/data/parquet",
+                    "ZEEK_HUNT_HOST": "0.0.0.0",
+                }
+            )
+
+        with self.assertRaisesRegex(ValueError, "1 to 65535"):
+            load_config(
+                environ={
+                    "ZEEK_LOG_DIR": "/sensor/logs",
+                    "PARQUET_DIR": "/data/parquet",
+                    "ZEEK_HUNT_PORT": "65536",
+                }
+            )
+
+    def test_app_config_cannot_bypass_loopback_host_validation(self) -> None:
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            AppConfig(
+                zeek_log_dir=Path("/sensor/logs"),
+                parquet_dir=Path("/data/parquet"),
+                mcp_host="0.0.0.0",
+            )
 
     def test_requires_both_directories(self) -> None:
         with self.assertRaisesRegex(ValueError, "zeek_log_dir"):

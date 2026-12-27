@@ -4,3 +4,13 @@ parquet_dir = "/var/lib/zeek-hunt/parquet"
 
 [storage]
 retention_days = 90
+
+[security]
+token_file = "/etc/zeek-hunt/tokens.sqlite3"
+
+[audit]
+log_file = "/var/log/zeek-hunt/audit.jsonl"
+
+[server]
+host = "127.0.0.1"
+port = 3141

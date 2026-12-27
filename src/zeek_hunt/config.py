@@ -6,6 +6,7 @@ import os
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,14 @@ class AppConfig:
     zeek_log_dir: Path
     parquet_dir: Path
     retention_days: int = 90
+    token_store_path: Path | None = None
+    audit_log_path: Path | None = None
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 3141
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mcp_host", _loopback_host(self.mcp_host))
+        object.__setattr__(self, "mcp_port", _positive_port(self.mcp_port))
 
 
 def load_config(
@@ -37,6 +46,9 @@ def load_config(
 
     paths = _section(settings, "paths")
     storage = _section(settings, "storage")
+    security = _section(settings, "security")
+    audit = _section(settings, "audit")
+    server = _section(settings, "server")
 
     zeek_log_dir = _required_path(
         env.get("ZEEK_LOG_DIR", paths.get("zeek_log_dir")),
@@ -65,10 +77,25 @@ def load_config(
     if retention_days < 1:
         raise ValueError("RETENTION_DAYS must be a positive integer.")
 
+    token_store_path = _optional_path(
+        env.get("ZEEK_HUNT_TOKEN_FILE", security.get("token_file")),
+        "security.token_file or ZEEK_HUNT_TOKEN_FILE",
+    )
+    audit_log_path = _optional_path(
+        env.get("ZEEK_HUNT_AUDIT_LOG", audit.get("log_file")),
+        "audit.log_file or ZEEK_HUNT_AUDIT_LOG",
+    )
+    mcp_host = env.get("ZEEK_HUNT_HOST", server.get("host", "127.0.0.1"))
+    mcp_port = env.get("ZEEK_HUNT_PORT", server.get("port", 3141))
+
     return AppConfig(
         zeek_log_dir=zeek_log_dir,
         parquet_dir=parquet_dir,
         retention_days=retention_days,
+        token_store_path=token_store_path,
+        audit_log_path=audit_log_path,
+        mcp_host=mcp_host,
+        mcp_port=mcp_port,
     )
 
 
@@ -83,3 +110,46 @@ def _required_path(value: Any, setting_name: str) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Set {setting_name} in the config file or environment.")
     return Path(value).expanduser()
+
+
+def _optional_path(value: Any, setting_name: str) -> Path | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{setting_name} must be a non-empty path.")
+    return Path(value).expanduser()
+
+
+def _loopback_host(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("server.host must be localhost or a loopback IP address.")
+    host = value.strip()
+    if host.lower() == "localhost":
+        return host
+    try:
+        address = ip_address(host)
+    except ValueError as error:
+        raise ValueError(
+            "server.host must be localhost or a loopback IP address."
+        ) from error
+    if not address.is_loopback:
+        raise ValueError("server.host must be a loopback address.")
+    return host
+
+
+def _positive_port(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("server.port must be an integer from 1 to 65535.")
+    if isinstance(value, int):
+        port = value
+    elif (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdecimal()
+    ):
+        port = int(value)
+    else:
+        raise ValueError("server.port must be an integer from 1 to 65535.")
+    if not 1 <= port <= 65_535:
+        raise ValueError("server.port must be an integer from 1 to 65535.")
+    return port
