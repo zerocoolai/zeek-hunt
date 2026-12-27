@@ -27,7 +27,78 @@ py -3.14 -m zeek_hunt.cli --config .\config.toml serve --transport stdio
 Windows is suitable for development and stdio testing. POSIX token-file
 ownership and permission checks apply to the Linux HTTP service deployment.
 
-Server packaging and offline installation are planned for a later rollout chunk.
+### Offline server package
+
+Build the versioned tarball on a machine with internet access, using the same
+Linux distribution release, CPU architecture, and Python version as the target
+Ubuntu server. The builder resolves dependencies once and includes pinned,
+SHA-256-verified wheels; installation itself does not access the network:
+
+```sh
+PYTHON=python3 scripts/package.sh
+(cd dist && sha256sum -c zeek-hunt-*.tar.gz.sha256)
+tar -xzf dist/zeek-hunt-*.tar.gz
+cd zeek-hunt-*/
+```
+
+The target server must have the matching Python interpreter and its `venv`
+module available before installation (on Ubuntu, typically provided by
+`python3-venv`). Set `ZEEK_HUNT_PYTHON` to the matching interpreter when
+`python3` does not select it.
+
+On macOS, the package builder can create a local validation bundle, but that
+bundle is specific to macOS and cannot be installed as the Ubuntu system
+service. Build the release artifact on the matching Ubuntu release before
+transferring it to the server.
+
+For a first system installation, install the service unit without starting it:
+
+```sh
+sudo ./scripts/install.sh --defer-service
+sudo install -o root -g zeek-hunt -m 0640 config.example.toml \
+  /etc/zeek-hunt/config.toml
+sudo install -d -o zeek-hunt -g zeek-hunt -m 0750 /var/log/zeek-hunt
+sudo /opt/zeek-hunt/current/venv/bin/zeek-hunt \
+  --config /etc/zeek-hunt/config.toml tokens add analyst
+sudo systemctl enable --now zeek-hunt.service
+```
+
+Edit the copied configuration for the server's Zeek log and Parquet paths
+before starting the service. The installer creates the dedicated
+`zeek-hunt` service account, `/var/lib/zeek-hunt` state directory, and the
+root-owned, setgid `/etc/zeek-hunt` token directory. Grant the service account
+read access to Zeek logs and ensure the configured Parquet directory is
+writable by that account. Keep the configuration root-owned with mode `0640`
+and group `zeek-hunt`; create the audit directory as shown above. The token
+database is created by the token command with restrictive permissions. The
+account and group are retained on uninstall so preserved files remain
+accessible after a reinstall.
+
+For later releases, verify the transferred archive checksum, extract it, and
+run `sudo ./scripts/install.sh`. The installer uses only bundled wheels,
+checks the configuration and permissions before switching the `current`
+symlink, restarts and checks the service, rolls back on failure, and removes
+the previous managed version after success. Config and data remain outside
+the version directories.
+
+Uninstall while retaining configuration and data:
+
+```sh
+sudo /opt/zeek-hunt/uninstall.sh
+```
+
+To also purge data, use `--purge` and type `PURGE` at the confirmation prompt:
+
+```sh
+sudo /opt/zeek-hunt/uninstall.sh --purge
+```
+
+Purge is limited to the exact configured `config.toml`, `tokens.sqlite3`,
+`audit.jsonl` and rotations, and `parquet` directory. It refuses symbolic-link
+paths and targets that overlap the configured Zeek source-log directory.
+Review the printed paths before confirming. Local installer lifecycle tests can use
+`--no-service --prefix /path/to/test-install`; this mode does not configure
+systemd and is not a production deployment option.
 
 ## Configuration
 

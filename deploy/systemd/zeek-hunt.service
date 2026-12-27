@@ -1,0 +1,21 @@
+[Unit]
+Description=Zeek Hunt authenticated MCP service
+After=network.target
+
+[Service]
+Type=simple
+User=zeek-hunt
+Group=zeek-hunt
+EnvironmentFile=/etc/zeek-hunt/service.env
+WorkingDirectory=${ZEEK_HUNT_STATE_DIR}
+ExecStart=${ZEEK_HUNT_INSTALL_ROOT}/current/venv/bin/zeek-hunt --config ${ZEEK_HUNT_CONFIG} serve --transport http
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

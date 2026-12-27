@@ -10,7 +10,7 @@ One chunk per session, each on its own branch. Merge to main by pull request bef
 - [x] 5. DuckDB queries, including unconverted logs
 - [x] 6. MCP server with search_logs, hashed tokens, audit log
 - [x] 7. HTTPS proxy template, certificate issue/renew tooling, and client setup instructions
-- [ ] 8. package.sh, install.sh, uninstall.sh
+- [x] 8. Offline package, hash-verified wheels, atomic install/upgrade/rollback, and guarded uninstall/purge
 - [ ] 9. Conversion timer, resource limits, size test, backfill
 
 Validate Ubuntu permissions, Nginx configuration, and live Claude Code/VS Code
