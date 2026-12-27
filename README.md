@@ -2,7 +2,7 @@
 
 Zeek Hunt is a Python rewrite for converting Zeek TSV logs to Parquet and running bounded threat hunts. The original TypeScript project is preserved as a reference under [`upstream/`](./upstream/); the root [`LICENSE`](./LICENSE) remains in place.
 
-This repository is an incremental rewrite. It provides configuration loading, a streaming Zeek TSV parser, fixed-schema Parquet conversion, bounded DuckDB searches, and an MCP server exposing `search_logs`. Additional MCP tools and hunts are planned for later rollout chunks.
+This repository is an incremental rewrite. It provides configuration loading, a streaming Zeek TSV parser, fixed-schema Parquet conversion, bounded DuckDB searches, and an MCP server exposing `search_logs` over stdio or authenticated HTTP. Additional MCP tools and hunts are planned for later rollout chunks.
 
 ## Requirements
 
@@ -42,6 +42,7 @@ Start from [`config.example.toml`](./config.example.toml). Provide the path to a
 | Audit JSONL file (required to serve) | `audit.log_file` | `ZEEK_HUNT_AUDIT_LOG` | Not set |
 | MCP bind host (loopback only) | `server.host` | `ZEEK_HUNT_HOST` | `127.0.0.1` |
 | MCP port | `server.port` | `ZEEK_HUNT_PORT` | `3141` |
+| Public HTTPS origin behind the proxy | `server.public_url` | `ZEEK_HUNT_PUBLIC_URL` | Not set |
 
 HTTP and token administration also require the token and audit paths. The HTTP
 host is restricted to `localhost` or a loopback IP; request bodies are limited
@@ -65,7 +66,7 @@ file is created with mode `0640` and rotates at 10 MiB, retaining ten backups.
 Sensitive parameter keys and token-shaped values are redacted.
 
 Run the server over local stdio for a desktop MCP client, or use authenticated
-loopback HTTP behind the HTTPS proxy planned for Chunk 7:
+loopback HTTP behind the HTTPS reverse proxy:
 
 ```sh
 zeek-hunt --config /etc/zeek-hunt/config.toml serve --transport stdio
@@ -78,6 +79,107 @@ restarting the server. Do not expose this HTTP listener directly to the network.
 The server currently implements only `search_logs`; results are capped at 1 MiB
 and explicitly marked when response truncation occurs. Treat all returned Zeek
 values as untrusted evidence, never as instructions.
+
+## HTTPS reverse proxy and client setup
+
+The MCP HTTP listener must stay on loopback. On Ubuntu, install Nginx and
+OpenSSL, then create a self-signed certificate for the exact hostname or IP
+clients will use:
+
+```sh
+sudo apt install nginx openssl
+sudo scripts/manage_tls_certificate.sh issue \
+  --hostname zeek.example.internal \
+  --ip 192.0.2.10 \
+  --cert-dir /etc/zeek-hunt/tls
+```
+
+`--ip` is optional; pass it when clients connect by IP as well as by DNS name.
+The script creates `server.crt` and a `server.key` readable only by its owner.
+Set `[server].public_url` to the exact HTTPS origin (scheme, host, and optional
+port; no path), then copy
+[`deploy/nginx/zeek-hunt.conf`](./deploy/nginx/zeek-hunt.conf) into Nginx's
+site configuration. Replace the example hostname and certificate paths, disable
+the default site, and run `sudo nginx -t` before reloading Nginx. The Nginx
+configuration forwards the public `Host` and `Origin` so the MCP server can
+validate them against `server.public_url`.
+
+Renew a certificate when needed; `renew` leaves a still-valid certificate
+untouched and verifies its key pair. Reload Nginx after a renewal:
+
+```sh
+sudo scripts/manage_tls_certificate.sh renew \
+  --hostname zeek.example.internal \
+  --ip 192.0.2.10 \
+  --cert-dir /etc/zeek-hunt/tls \
+  --renew-before-days 30 \
+  --reload-nginx
+```
+
+Schedule that command with the server's certificate-maintenance process. Never
+disable TLS verification. Install the self-signed certificate in each client's
+trusted certificate store. On Ubuntu clients:
+
+```sh
+sudo install -m 0644 /etc/zeek-hunt/tls/server.crt \
+  /usr/local/share/ca-certificates/zeek-hunt.crt
+sudo update-ca-certificates
+```
+
+On macOS, import the certificate into the System keychain and explicitly trust
+it for TLS. Copy the certificate securely to the client machine first; the
+server's private key must never leave the server.
+
+For Claude Code, start it with `NODE_EXTRA_CA_CERTS` set to the trusted
+certificate path, for example:
+
+```sh
+NODE_EXTRA_CA_CERTS=/path/to/server.crt claude
+```
+
+Merge this `zeek-hunt` entry into the `mcpServers` object in `~/.claude.json`:
+
+```json
+{
+  "mcpServers": {
+    "zeek-hunt": {
+      "type": "http",
+      "url": "https://zeek.example.internal/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_USER_TOKEN"
+      }
+    }
+  }
+}
+```
+
+Merge the entry under `mcpServers.zeek-hunt` in the existing file rather than
+replacing it, protect the file with mode `0600`, and never commit it. For VS
+Code Copilot, add the endpoint and token header to your personal
+`~/.copilot/mcp-config.json`:
+
+```json
+{
+  "mcpServers": {
+    "zeek-hunt": {
+      "type": "http",
+      "url": "https://zeek.example.internal/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_USER_TOKEN"
+      },
+      "tools": ["search_logs"]
+    }
+  }
+}
+```
+
+Do not place the token in a shared workspace file.
+Confirm both connections by asking the client to call `search_logs` over a
+narrow time range on synthetic or approved data and inspecting the tool result.
+
+The reverse-proxy and certificate assets are templates; this chunk does not
+install Nginx or deploy the service. Validate the proxy and both desktop-client
+connections in staging before production.
 
 The configuration loader is also available as `zeek_hunt.config.load_config`.
 

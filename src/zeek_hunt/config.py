@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -20,10 +21,12 @@ class AppConfig:
     audit_log_path: Path | None = None
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 3141
+    public_url: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mcp_host", _loopback_host(self.mcp_host))
         object.__setattr__(self, "mcp_port", _positive_port(self.mcp_port))
+        object.__setattr__(self, "public_url", _https_public_url(self.public_url))
 
 
 def load_config(
@@ -87,6 +90,7 @@ def load_config(
     )
     mcp_host = env.get("ZEEK_HUNT_HOST", server.get("host", "127.0.0.1"))
     mcp_port = env.get("ZEEK_HUNT_PORT", server.get("port", 3141))
+    public_url = env.get("ZEEK_HUNT_PUBLIC_URL", server.get("public_url"))
 
     return AppConfig(
         zeek_log_dir=zeek_log_dir,
@@ -96,6 +100,7 @@ def load_config(
         audit_log_path=audit_log_path,
         mcp_host=mcp_host,
         mcp_port=mcp_port,
+        public_url=public_url,
     )
 
 
@@ -153,3 +158,53 @@ def _positive_port(value: Any) -> int:
     if not 1 <= port <= 65_535:
         raise ValueError("server.port must be an integer from 1 to 65535.")
     return port
+
+
+def _https_public_url(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("server.public_url must be an HTTPS origin.")
+    url = value.strip()
+    parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("server.public_url must contain a valid port.") from error
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.netloc.endswith(":")
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or any(character in url for character in "\r\n\t ?#")
+        or (port is not None and not 1 <= port <= 65_535)
+    ):
+        raise ValueError(
+            "server.public_url must be an HTTPS origin without credentials, "
+            "path, query, or fragment."
+        )
+    hostname = parsed.hostname.lower()
+    try:
+        ip_address(hostname)
+    except ValueError:
+        if (
+            len(hostname) > 253
+            or any(
+                not label
+                or len(label) > 63
+                or label.startswith("-")
+                or label.endswith("-")
+                or not label.isascii()
+                or not all(character.isalnum() or character == "-" for character in label)
+                for label in hostname.rstrip(".").split(".")
+            )
+        ):
+            raise ValueError("server.public_url must contain a valid hostname.")
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    authority = hostname if port in (None, 443) else f"{hostname}:{port}"
+    return f"https://{authority}"

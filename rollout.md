@@ -8,10 +8,13 @@ One chunk per session, each on its own branch. Merge to main by pull request bef
 - [x] 3. Parquet writer for conn: safe reruns, retention
 - [x] 4. Remaining log types, including dhcp
 - [x] 5. DuckDB queries, including unconverted logs
-- [ ] 6. MCP server with search_logs, hashed tokens, audit log
-- [ ] 7. HTTPS proxy and certificate; test both AI clients
+- [x] 6. MCP server with search_logs, hashed tokens, audit log
+- [x] 7. HTTPS proxy template, certificate issue/renew tooling, and client setup instructions
 - [ ] 8. package.sh, install.sh, uninstall.sh
 - [ ] 9. Conversion timer, resource limits, size test, backfill
+
+Validate Ubuntu permissions, Nginx configuration, and live Claude Code/VS Code
+Copilot connections after Chunk 9, before release deployment.
 
 ## Release 2: hunts and daily report
 - [ ] 10. Hunt framework, thresholds, allowlist
