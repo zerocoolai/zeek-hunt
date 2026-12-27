@@ -126,6 +126,7 @@ class McpServerTests(unittest.TestCase):
                 token_store_path=root / "tokens.sqlite3",
                 audit_log_path=root / "audit.jsonl",
                 mcp_port=3141,
+                public_url="https://zeek.example.test",
             )
             server, audit = create_mcp_server(
                 config,
@@ -136,8 +137,8 @@ class McpServerTests(unittest.TestCase):
                 transport="http",
                 path="/mcp",
                 host_origin_protection=True,
-                allowed_hosts=_allowed_hosts(config.mcp_port),
-                allowed_origins=_allowed_origins(config.mcp_port),
+                allowed_hosts=_allowed_hosts(config.mcp_port, config.public_url),
+                allowed_origins=_allowed_origins(config.mcp_port, config.public_url),
             )
             try:
                 bad_host = asyncio.run(
@@ -153,6 +154,13 @@ class McpServerTests(unittest.TestCase):
                 unauthorized = asyncio.run(
                     _asgi_status(app, host="localhost:3141")
                 )
+                public_origin_unauthorized = asyncio.run(
+                    _asgi_status(
+                        app,
+                        host="zeek.example.test",
+                        origin="https://zeek.example.test",
+                    )
+                )
                 oversized = asyncio.run(
                     _asgi_status(
                         app,
@@ -167,6 +175,7 @@ class McpServerTests(unittest.TestCase):
         self.assertIn(bad_host, (403, 421))
         self.assertEqual(bad_origin, 403)
         self.assertEqual(unauthorized, 401)
+        self.assertEqual(public_origin_unauthorized, 401)
         self.assertEqual(oversized, 413)
 
 

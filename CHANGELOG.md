@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added an Nginx HTTPS reverse-proxy template and self-signed certificate issue/renew script, plus public HTTPS origin validation for proxy Host and Origin checks.
+- Documented certificate trust and remote MCP setup for Claude Code and VS Code Copilot.
 - Added the FastMCP `search_logs` server over stdio and authenticated loopback HTTP, with one-time SHA-256-hashed user tokens, live revocation, bounded responses, and rotating redacted audit logs.
 - Added token administration commands, MCP server settings, and configuration for token storage, audit logs, and the loopback listener.
 - Added bounded, parameterized DuckDB searches across converted Parquet and unconverted raw Zeek logs, with catalog-based source deduplication, time/row/concurrency/runtime limits, and truncation reporting.

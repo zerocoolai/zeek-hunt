@@ -7,6 +7,7 @@ import getpass
 import json
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import AccessToken, TokenVerifier
@@ -146,8 +147,8 @@ def run_http_server(server: FastMCP, config: AppConfig) -> None:
         log_level="info",
         path="/mcp",
         host_origin_protection=True,
-        allowed_hosts=_allowed_hosts(config.mcp_port),
-        allowed_origins=_allowed_origins(config.mcp_port),
+        allowed_hosts=_allowed_hosts(config.mcp_port, config.public_url),
+        allowed_origins=_allowed_origins(config.mcp_port, config.public_url),
     )
 
 
@@ -218,11 +219,17 @@ def _serialized_size(value: Any) -> int:
     )
 
 
-def _allowed_hosts(port: int) -> list[str]:
+def _allowed_hosts(port: int, public_url: str | None = None) -> list[str]:
     hosts = ["localhost", "127.0.0.1", "[::1]"]
-    return [f"{host}:{port}" for host in hosts]
+    allowed = [f"{host}:{port}" for host in hosts]
+    if public_url is not None:
+        allowed.append(urlsplit(public_url).netloc)
+    return allowed
 
 
-def _allowed_origins(port: int) -> list[str]:
+def _allowed_origins(port: int, public_url: str | None = None) -> list[str]:
     hosts = ["localhost", "127.0.0.1", "[::1]"]
-    return [f"http://{host}:{port}" for host in hosts]
+    allowed = [f"http://{host}:{port}" for host in hosts]
+    if public_url is not None:
+        allowed.append(public_url)
+    return allowed

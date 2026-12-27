@@ -62,7 +62,8 @@ class LoadConfigTests(unittest.TestCase):
                 'log_file = "/var/log/zeek-hunt/audit.jsonl"\n'
                 '[server]\n'
                 'host = "::1"\n'
-                'port = 3142\n',
+                'port = 3142\n'
+                'public_url = "https://zeek.example.test"\n',
                 encoding="utf-8",
             )
 
@@ -78,6 +79,7 @@ class LoadConfigTests(unittest.TestCase):
         )
         self.assertEqual(config.mcp_host, "::1")
         self.assertEqual(config.mcp_port, 3142)
+        self.assertEqual(config.public_url, "https://zeek.example.test")
 
     def test_mcp_environment_settings_override_file(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -110,6 +112,41 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual(config.audit_log_path, Path("/tmp/test-audit.jsonl"))
         self.assertEqual(config.mcp_host, "127.0.0.1")
         self.assertEqual(config.mcp_port, 4433)
+
+    def test_loads_public_https_origin_for_reverse_proxy(self) -> None:
+        config = load_config(
+            environ={
+                "ZEEK_LOG_DIR": "/sensor/logs",
+                "PARQUET_DIR": "/data/parquet",
+                "ZEEK_HUNT_PUBLIC_URL": "https://ZEEK.example.test:8443",
+            }
+        )
+
+        self.assertEqual(config.public_url, "https://zeek.example.test:8443")
+        default_port = load_config(
+            environ={
+                "ZEEK_LOG_DIR": "/sensor/logs",
+                "PARQUET_DIR": "/data/parquet",
+                "ZEEK_HUNT_PUBLIC_URL": "https://zeek.example.test:443",
+            }
+        )
+        self.assertEqual(default_port.public_url, "https://zeek.example.test")
+
+    def test_rejects_public_urls_that_are_not_https_origins(self) -> None:
+        for public_url in (
+            "http://zeek.example.test",
+            "https://zeek.example.test/mcp",
+            "https://user@zeek.example.test",
+            "https://zeek.example.test:bad",
+            "https://bad host",
+        ):
+            with self.subTest(public_url=public_url):
+                with self.assertRaisesRegex(ValueError, "server.public_url"):
+                    AppConfig(
+                        zeek_log_dir=Path("/sensor/logs"),
+                        parquet_dir=Path("/data/parquet"),
+                        public_url=public_url,
+                    )
 
     def test_rejects_non_loopback_server_host_and_invalid_port(self) -> None:
         with self.assertRaisesRegex(ValueError, "loopback"):
