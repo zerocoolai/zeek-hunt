@@ -6,7 +6,7 @@ Read CLAUDE.md first, then this file, spec.md and rollout.md.
 - https://github.com/lidless-labs/zeek-mcp (TypeScript in the 4.0.0 listing; MIT, keep the license notice)
 
 ## Current status
-- Chunks 1–9 are merged to `main`. Ubuntu Actions passes the full suite on Python 3.11 and 3.14; a staging install exposed systemd unit path interpolation, now fixed on `chunk-09-systemd-unit-fix` with the full local test suite passing. Ubuntu CI remains pending. The TypeScript upstream reference is under `upstream/`; the Python scaffold, configuration loader, streaming TSV parser, typed Parquet conversion for all 15 supported log types, bounded DuckDB search, and authenticated MCP service are in place.
+- Chunks 1–9 are merged to `main`. A staging install exposed systemd unit path interpolation, now fixed on `chunk-09-systemd-unit-fix`; the 70-test local suite and Ubuntu Actions on Python 3.11 and 3.14 pass. The TypeScript upstream reference is under `upstream/`; the Python scaffold, configuration loader, streaming TSV parser, typed Parquet conversion for all 15 supported log types, bounded DuckDB search, and authenticated MCP service are in place.
 - Chunk 4 adds a shared `convert_log_file` API, fixed schemas for standard Zeek 9.0 base logs, strict rejection of unsupported custom columns, and synthetic conversion tests for every schema.
 - Chunk 5 adds `search_logs`, which searches converted Parquet and unconverted raw TSV without double-counting a changed source; it enforces query bounds and reports truncation and rejected raw rows.
 - Chunk 6 exposes `search_logs` over stdio and authenticated loopback Streamable HTTP. User tokens are random, shown once, and stored as SHA-256 hashes; HTTP authorization reloads the token store so revocation takes effect immediately. Tool calls write rotating JSONL audit events with sensitive parameter keys redacted. Request and result sizes are bounded.
@@ -15,7 +15,7 @@ Read CLAUDE.md first, then this file, spec.md and rollout.md.
 - Chunk 9 adds hourly rotated-log conversion, a configurable 10% filesystem free-space reserve, bounded one-day-default backfill with retention-footprint projection, systemd CPU/memory limits, and synthetic capacity validation against the 20 GB/day target. The 69-test suite passes on Ubuntu 24.04 with Python 3.11 and 3.14; operational staging checks remain.
 
 ## Next step
-- Complete the systemd unit path fix and validate it on Ubuntu, then continue checking Ubuntu permissions, Nginx syntax, and live Claude Code/VS Code Copilot connections in staging.
+- Review and merge PR #11. Rebuild and install the Ubuntu bundle in staging, then verify service startup and continue checking Ubuntu permissions, Nginx syntax, and live Claude Code/VS Code Copilot connections.
 
 ## Setup and commands
 - Python: `PYTHONPATH=src python3 -m unittest discover -s tests -v`
