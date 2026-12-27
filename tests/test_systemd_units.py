@@ -43,7 +43,7 @@ class SystemdUnitRenderingTests(unittest.TestCase):
                 ("zeek-hunt-convert.service", "convert"),
             ):
                 unit = (output_dir / unit_name).read_text(encoding="utf-8")
-                self.assertIn(f'WorkingDirectory="{state_dir}"', unit)
+                self.assertIn(f'WorkingDirectory={state_dir}', unit)
                 self.assertIn(
                     f'ExecStart="{install_root}/current/venv/bin/zeek-hunt"',
                     unit,

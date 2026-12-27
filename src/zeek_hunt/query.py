@@ -10,11 +10,12 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
 
+from zeek_hunt.discovery import iter_log_entries
 from zeek_hunt.parquet import (
     _CATALOG_NAME,
     _managed_output_path,
@@ -153,7 +154,7 @@ def _run_search(
     _check_deadline(deadline, timeout_expired)
     parquet_root = _query_storage_root(parquet_dir)
     raw_sources = _discover_raw_sources(
-        log_root, log_type, deadline, timeout_expired
+        log_root, log_type, deadline, timeout_expired, start.date(), end.date()
     )
     parquet_files, raw_sources, warnings = _select_sources(
         parquet_root, log_type, raw_sources, deadline, timeout_expired
@@ -383,9 +384,11 @@ def _discover_raw_sources(
     log_type: str,
     deadline: float,
     timeout_expired: threading.Event,
+    start_date: date,
+    end_date: date,
 ) -> tuple[_RawSource, ...]:
     sources: list[_RawSource] = []
-    for candidate in sorted(log_root.iterdir(), key=lambda path: path.name):
+    for candidate in iter_log_entries(log_root, start_date, end_date):
         _check_deadline(deadline, timeout_expired)
         if (
             not candidate.name.startswith(f"{log_type}.")

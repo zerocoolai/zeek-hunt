@@ -11,6 +11,7 @@ from pathlib import Path
 
 import duckdb
 
+from zeek_hunt.discovery import iter_log_entries
 from zeek_hunt.parquet import (
     ConversionResult,
     DiskSpaceError,
@@ -251,7 +252,7 @@ def _discover_rotated_logs(
 ) -> tuple[tuple[RotatedLog, ...], list[ConversionIssue]]:
     candidates: list[RotatedLog] = []
     issues: list[ConversionIssue] = []
-    for source in sorted(log_root.iterdir(), key=lambda item: item.name):
+    for source in iter_log_entries(log_root):
         log_type = source.name.partition(".")[0]
         if (
             log_type not in LOG_SCHEMAS
