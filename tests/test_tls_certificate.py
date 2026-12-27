@@ -91,10 +91,30 @@ class TlsCertificateScriptTests(unittest.TestCase):
             self.assertNotEqual(cert_path.read_bytes(), original)
 
             renewed = cert_path.read_bytes()
+            changed_hostname = "new.zeek.example.test"
+            previous_host_check = subprocess.run(
+                [
+                    "openssl",
+                    "x509",
+                    "-in",
+                    str(cert_path),
+                    "-checkhost",
+                    changed_hostname,
+                    "-noout",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                previous_host_check.returncode,
+                0,
+                "The existing certificate unexpectedly matches the changed hostname.",
+            )
             changed_name = self._run(
                 "renew",
                 "--hostname",
-                "new.zeek.example.test",
+                changed_hostname,
                 "--cert-dir",
                 str(cert_dir),
                 "--valid-days",
@@ -103,7 +123,11 @@ class TlsCertificateScriptTests(unittest.TestCase):
                 "1",
             )
             self.assertEqual(changed_name.returncode, 0, changed_name.stderr)
-            self.assertNotEqual(cert_path.read_bytes(), renewed)
+            self.assertNotEqual(
+                cert_path.read_bytes(),
+                renewed,
+                f"Hostname renewal did not replace the certificate: {changed_name.stdout}",
+            )
             subprocess.run(
                 [
                     "openssl",
@@ -111,7 +135,7 @@ class TlsCertificateScriptTests(unittest.TestCase):
                     "-in",
                     str(cert_path),
                     "-checkhost",
-                    "new.zeek.example.test",
+                    changed_hostname,
                     "-noout",
                 ],
                 capture_output=True,
