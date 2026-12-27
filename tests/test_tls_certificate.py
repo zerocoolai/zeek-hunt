@@ -106,10 +106,35 @@ class TlsCertificateScriptTests(unittest.TestCase):
                 text=True,
                 check=False,
             )
+            certificate_details = subprocess.run(
+                [
+                    "openssl",
+                    "x509",
+                    "-in",
+                    str(cert_path),
+                    "-noout",
+                    "-subject",
+                    "-ext",
+                    "subjectAltName",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            openssl_version = subprocess.run(
+                ["openssl", "version"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertNotEqual(
                 previous_host_check.returncode,
                 0,
-                "The existing certificate unexpectedly matches the changed hostname.",
+                "The existing certificate unexpectedly matches the changed hostname. "
+                f"OpenSSL: {openssl_version.stdout.strip()}; "
+                f"certificate: {certificate_details.stdout.strip()}; "
+                f"check output: {previous_host_check.stdout.strip()} "
+                f"{previous_host_check.stderr.strip()}",
             )
             changed_name = self._run(
                 "renew",
