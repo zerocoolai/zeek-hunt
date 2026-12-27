@@ -79,6 +79,49 @@ print(result.rows_written, result.rejected_lines, result.skipped)
 
 `convert_conn_file` remains available as a convenience wrapper for conn logs.
 
+## Searching Zeek logs
+
+Use `zeek_hunt.query.search_logs` to search any supported log type across
+converted Parquet files and raw rotated TSV files that have not yet been
+converted. The query checks the conversion catalog and file fingerprints so a
+changed source is read as raw TSV instead of returning both its stale Parquet
+output and current records.
+
+Search times must be timezone-aware datetimes; the start is inclusive, the end
+is exclusive, and the requested range cannot exceed 90 days. Equality filters
+are restricted to fields in that log type's
+fixed schema; filter values are bound parameters, not SQL. Each query returns
+at most 1,000 rows by default (10,000 maximum) and reports whether results were
+truncated. Searches are limited to two at once, one DuckDB thread and 4 GB per
+query, and a five-minute runtime. Malformed raw rows are counted and reported
+in the result; a missing log type produces a warning and an empty result.
+
+```python
+from datetime import datetime, timedelta, timezone
+
+from zeek_hunt.config import load_config
+from zeek_hunt.query import search_logs
+
+config = load_config()
+end = datetime.now(timezone.utc)
+result = search_logs(
+    "dns",
+    end - timedelta(hours=1),
+    end,
+    config.zeek_log_dir,
+    config.parquet_dir,
+    filters={"query": "example.org"},
+    limit=500,
+)
+for row in result.rows:
+    for column, value in zip(result.columns, row):
+        print(column, value)
+if result.truncated:
+    print("Results were truncated; narrow the time range or filters.")
+for warning in result.warnings:
+    print(warning)
+```
+
 ## Tests
 
 Run the Python tests from the repository root:
