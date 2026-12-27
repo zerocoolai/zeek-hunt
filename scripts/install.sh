@@ -145,6 +145,8 @@ versions_dir="$install_root/versions"
 current_link="$install_root/current"
 release_dir="$versions_dir/$release_id"
 service_unit="/etc/systemd/system/zeek-hunt.service"
+convert_service_unit="/etc/systemd/system/zeek-hunt-convert.service"
+convert_timer_unit="/etc/systemd/system/zeek-hunt-convert.timer"
 service_env="/etc/zeek-hunt/service.env"
 
 if [[ "$no_service" != true ]]; then
@@ -297,12 +299,18 @@ if [[ "$no_service" != true ]]; then
     chown root:"$service_group" "$service_env_tmp"
     chmod 0640 "$service_env_tmp"
     mv -f "$service_env_tmp" "$service_env"
-    if [[ -L "$service_unit" ]]; then
-        printf 'Systemd service unit must not be a symbolic link: %s\n' "$service_unit" >&2
-        exit 1
-    fi
+    for unit_path in "$service_unit" "$convert_service_unit" "$convert_timer_unit"; do
+        if [[ -L "$unit_path" ]]; then
+            printf 'Systemd unit must not be a symbolic link: %s\n' "$unit_path" >&2
+            exit 1
+        fi
+    done
     install -o root -g root -m 0644 \
         "$bundle_root/deploy/systemd/zeek-hunt.service" "$service_unit"
+    install -o root -g root -m 0644 \
+        "$bundle_root/deploy/systemd/zeek-hunt-convert.service" "$convert_service_unit"
+    install -o root -g root -m 0644 \
+        "$bundle_root/deploy/systemd/zeek-hunt-convert.timer" "$convert_timer_unit"
     systemctl daemon-reload
 fi
 
@@ -378,12 +386,25 @@ if [[ "$no_service" != true && "$defer_service" != true ]]; then
         if [[ "$created_release" == true ]]; then rm -rf "$release_dir"; fi
         exit 1
     fi
+    if ! systemctl enable zeek-hunt-convert.timer; then
+        printf 'Could not enable the conversion timer; restoring the previous release.\n' >&2
+        if [[ -z "$old_target" ]]; then
+            systemctl disable zeek-hunt.service \
+                || printf 'Could not disable the service; inspect systemd.\n' >&2
+            systemctl disable zeek-hunt-convert.timer \
+                || printf 'Could not disable the conversion timer; inspect systemd.\n' >&2
+        fi
+        restore_current
+        if [[ "$created_release" == true ]]; then rm -rf "$release_dir"; fi
+        exit 1
+    fi
     if ! systemctl restart zeek-hunt.service; then
         printf 'New release failed to start; restoring the previous release.\n' >&2
         restore_current
         if [[ -n "$old_target" ]]; then
             systemctl restart zeek-hunt.service || printf 'Previous release could not be restarted; inspect systemd journal.\n' >&2
         else
+            systemctl disable --now zeek-hunt-convert.timer || printf 'Could not stop conversion timer; inspect systemd.\n' >&2
             if ! systemctl disable --now zeek-hunt.service; then
                 printf 'Could not stop the failed first installation; inspect systemd.\n' >&2
             fi
@@ -397,6 +418,22 @@ if [[ "$no_service" != true && "$defer_service" != true ]]; then
         if [[ -n "$old_target" ]]; then
             systemctl restart zeek-hunt.service || printf 'Previous release could not be restarted; inspect systemd journal.\n' >&2
         else
+            systemctl disable --now zeek-hunt-convert.timer || printf 'Could not stop conversion timer; inspect systemd.\n' >&2
+            if ! systemctl disable --now zeek-hunt.service; then
+                printf 'Could not stop the failed first installation; inspect systemd.\n' >&2
+            fi
+        fi
+        if [[ "$created_release" == true ]]; then rm -rf "$release_dir"; fi
+        exit 1
+    fi
+    if ! systemctl start zeek-hunt-convert.timer; then
+        printf 'Could not start the conversion timer; restoring the previous release.\n' >&2
+        restore_current
+        if [[ -n "$old_target" ]]; then
+            systemctl restart zeek-hunt.service || printf 'Previous release could not be restarted; inspect systemd journal.\n' >&2
+        else
+            systemctl disable zeek-hunt-convert.timer \
+                || printf 'Could not disable conversion timer; inspect systemd.\n' >&2
             if ! systemctl disable --now zeek-hunt.service; then
                 printf 'Could not stop the failed first installation; inspect systemd.\n' >&2
             fi
@@ -407,7 +444,7 @@ if [[ "$no_service" != true && "$defer_service" != true ]]; then
 fi
 
 if [[ "$defer_service" == true ]]; then
-    printf 'Installed %s. Configure tokens and permissions, then start zeek-hunt.service.\n' "$release_id"
+    printf 'Installed %s. Configure tokens and permissions, then start zeek-hunt.service and enable zeek-hunt-convert.timer.\n' "$release_id"
 else
     printf 'Installed and health-checked %s.\n' "$release_id"
 fi

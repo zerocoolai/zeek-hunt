@@ -61,6 +61,7 @@ sudo install -d -o zeek-hunt -g zeek-hunt -m 0750 /var/log/zeek-hunt
 sudo /opt/zeek-hunt/current/venv/bin/zeek-hunt \
   --config /etc/zeek-hunt/config.toml tokens add analyst
 sudo systemctl enable --now zeek-hunt.service
+sudo systemctl enable --now zeek-hunt-convert.timer
 ```
 
 Edit the copied configuration for the server's Zeek log and Parquet paths
@@ -73,6 +74,11 @@ and group `zeek-hunt`; create the audit directory as shown above. The token
 database is created by the token command with restrictive permissions. The
 account and group are retained on uninstall so preserved files remain
 accessible after a reinstall.
+
+The regular installer enables the hourly conversion timer automatically. With
+`--defer-service`, enable it after configuring paths and permissions as shown
+above. The conversion job and MCP service are each limited by systemd to two
+CPU cores and 8 GiB of memory.
 
 For later releases, verify the transferred archive checksum, extract it, and
 run `sudo ./scripts/install.sh`. The installer uses only bundled wheels,
@@ -109,6 +115,7 @@ Start from [`config.example.toml`](./config.example.toml). Provide the path to a
 | Zeek log directory | `paths.zeek_log_dir` | `ZEEK_LOG_DIR` | Required |
 | Parquet directory | `paths.parquet_dir` | `PARQUET_DIR` | Required |
 | Parquet retention in days | `storage.retention_days` | `RETENTION_DAYS` | `90` |
+| Minimum free filesystem capacity to preserve | `storage.min_free_percent` | `MIN_FREE_DISK_PERCENT` | `10` |
 | Token database (required for HTTP and token commands) | `security.token_file` | `ZEEK_HUNT_TOKEN_FILE` | Not set |
 | Audit JSONL file (required to serve) | `audit.log_file` | `ZEEK_HUNT_AUDIT_LOG` | Not set |
 | MCP bind host (loopback only) | `server.host` | `ZEEK_HUNT_HOST` | `127.0.0.1` |
@@ -291,6 +298,32 @@ print(result.rows_written, result.rejected_lines, result.skipped)
 ```
 
 `convert_conn_file` remains available as a convenience wrapper for conn logs.
+
+### Scheduled conversion and backfill
+
+The hourly systemd timer runs `zeek-hunt convert`, which processes supported
+rotated `.log` and `.log.gz` files opened in the prior two hours. The active
+`<type>.log` file and Zeek source files are never modified. Missing log types
+are reported without failing the run; malformed files and conversion failures
+are reported explicitly. Conversion stops before consuming the configured
+free-space reserve, which defaults to 10% of the filesystem and can be changed
+with `storage.min_free_percent` or `MIN_FREE_DISK_PERCENT`.
+
+Run a one-day initial backfill and review its estimated Parquet footprint
+before choosing a larger window. The default is one day, and the largest
+allowed backfill is the configured retention period:
+
+```sh
+zeek-hunt --config /etc/zeek-hunt/config.toml convert
+zeek-hunt --config /etc/zeek-hunt/config.toml backfill
+zeek-hunt --config /etc/zeek-hunt/config.toml backfill --days 7
+```
+
+The backfill report includes processed source bytes, Parquet bytes, row and
+rejection counts, remaining older files, and a projected Parquet footprint
+based on the selected sample and eligible source volume. It is an estimate;
+validate throughput and disk capacity on the target Ubuntu server before
+starting a large historical run.
 
 ## Searching Zeek logs
 

@@ -88,6 +88,12 @@ class PackagingLifecycleTests(unittest.TestCase):
                 f"Unexpected bundle contents: {[item.name for item in bundle.iterdir()]}",
             )
             self.assertTrue(any((bundle / "wheels").glob("*.whl")))
+            for unit_name in (
+                "zeek-hunt.service",
+                "zeek-hunt-convert.service",
+                "zeek-hunt-convert.timer",
+            ):
+                self.assertTrue((bundle / "deploy" / "systemd" / unit_name).is_file())
 
             prefix = root / "install"
             install_command = [

@@ -13,7 +13,22 @@ import tomllib
 from pathlib import Path
 
 _UNIT_PATH = Path("/etc/systemd/system/zeek-hunt.service")
+_CONVERT_SERVICE_PATH = Path("/etc/systemd/system/zeek-hunt-convert.service")
+_CONVERT_TIMER_PATH = Path("/etc/systemd/system/zeek-hunt-convert.timer")
 _SERVICE_ENV = Path("/etc/zeek-hunt/service.env")
+_MANAGED_UNITS = (
+    (_UNIT_PATH, "zeek-hunt.service", "Description=Zeek Hunt authenticated MCP service"),
+    (
+        _CONVERT_SERVICE_PATH,
+        "zeek-hunt-convert.service",
+        "Description=Convert rotated Zeek logs to Parquet",
+    ),
+    (
+        _CONVERT_TIMER_PATH,
+        "zeek-hunt-convert.timer",
+        "Description=Hourly conversion of rotated Zeek logs",
+    ),
+)
 _ALLOWED_ROOT_ENTRIES = {
     "current",
     "versions",
@@ -124,7 +139,7 @@ def _validate_managed_entries(prefix: Path) -> None:
 
 def _read_service_environment() -> dict[str, str]:
     if not _SERVICE_ENV.exists():
-        if _UNIT_PATH.exists():
+        if any(path.exists() or path.is_symlink() for path, _, _ in _MANAGED_UNITS):
             raise ValueError(
                 "Systemd unit exists without its managed environment file; "
                 "inspect it before uninstalling."
@@ -252,28 +267,34 @@ def _remove_service(settings: dict[str, str]) -> None:
         return
     if os.geteuid() != 0:
         raise PermissionError("Run uninstall with sudo to remove the system service.")
-    if _UNIT_PATH.is_symlink():
-        raise ValueError("Systemd unit path must not be a symbolic link.")
-    if _UNIT_PATH.exists():
-        if not _UNIT_PATH.is_file():
-            raise ValueError("Systemd unit path is not a regular file.")
-        if "Description=Zeek Hunt authenticated MCP service" not in _UNIT_PATH.read_text(
-            encoding="utf-8"
-        ):
-            raise ValueError("Systemd unit does not match the managed Zeek Hunt unit.")
+    installed_units: list[tuple[Path, str, str]] = []
+    for path, unit_name, description in _MANAGED_UNITS:
+        if path.is_symlink():
+            raise ValueError(f"Systemd unit path must not be a symbolic link: {path}")
+        if not path.exists():
+            continue
+        if not path.is_file():
+            raise ValueError(f"Systemd unit path is not a regular file: {path}")
+        if description not in path.read_text(encoding="utf-8"):
+            raise ValueError(f"Systemd unit does not match the managed unit: {path}")
+        installed_units.append((path, unit_name, description))
+    if installed_units:
         if shutil.which("systemctl") is None:
             raise FileNotFoundError("systemctl is required to remove the service.")
-        if subprocess.run(
-            ["systemctl", "is-active", "--quiet", "zeek-hunt.service"],
-            check=False,
-        ).returncode == 0:
-            subprocess.run(["systemctl", "stop", "zeek-hunt.service"], check=True)
-        if subprocess.run(
-            ["systemctl", "is-enabled", "--quiet", "zeek-hunt.service"],
-            check=False,
-        ).returncode == 0:
-            subprocess.run(["systemctl", "disable", "zeek-hunt.service"], check=True)
-        _UNIT_PATH.unlink()
+        for _, unit_name, _ in reversed(installed_units):
+            if subprocess.run(
+                ["systemctl", "is-active", "--quiet", unit_name],
+                check=False,
+            ).returncode == 0:
+                subprocess.run(["systemctl", "stop", unit_name], check=True)
+        for _, unit_name, _ in reversed(installed_units):
+            if subprocess.run(
+                ["systemctl", "is-enabled", "--quiet", unit_name],
+                check=False,
+            ).returncode == 0:
+                subprocess.run(["systemctl", "disable", unit_name], check=True)
+        for path, _, _ in installed_units:
+            path.unlink()
         subprocess.run(["systemctl", "daemon-reload"], check=True)
     if _SERVICE_ENV.exists():
         _SERVICE_ENV.unlink()
