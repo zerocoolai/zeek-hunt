@@ -2,7 +2,7 @@
 
 Zeek Hunt is a Python rewrite for converting Zeek TSV logs to Parquet and running bounded threat hunts. The original TypeScript project is preserved as a reference under [`upstream/`](./upstream/); the root [`LICENSE`](./LICENSE) remains in place.
 
-This repository is an incremental rewrite. It provides configuration loading, a streaming Zeek TSV parser, and conversion of supported Zeek logs to Parquet. Query, MCP, and hunt functionality is planned for later rollout chunks.
+This repository is an incremental rewrite. It provides configuration loading, a streaming Zeek TSV parser, fixed-schema Parquet conversion, bounded DuckDB searches, and an MCP server exposing `search_logs`. Additional MCP tools and hunts are planned for later rollout chunks.
 
 ## Requirements
 
@@ -10,7 +10,7 @@ This repository is an incremental rewrite. It provides configuration loading, a 
 
 ## Installation
 
-For development, install the project and its pinned DuckDB dependency from the repository root:
+For development, install the project and its pinned dependencies from the repository root:
 
 ```sh
 python3 -m pip install -e .
@@ -20,7 +20,12 @@ On Windows PowerShell:
 
 ```powershell
 py -3.14 -m pip install -e .
+# After creating a local config.toml with Windows paths:
+py -3.14 -m zeek_hunt.cli --config .\config.toml serve --transport stdio
 ```
+
+Windows is suitable for development and stdio testing. POSIX token-file
+ownership and permission checks apply to the Linux HTTP service deployment.
 
 Server packaging and offline installation are planned for a later rollout chunk.
 
@@ -33,13 +38,48 @@ Start from [`config.example.toml`](./config.example.toml). Provide the path to a
 | Zeek log directory | `paths.zeek_log_dir` | `ZEEK_LOG_DIR` | Required |
 | Parquet directory | `paths.parquet_dir` | `PARQUET_DIR` | Required |
 | Parquet retention in days | `storage.retention_days` | `RETENTION_DAYS` | `90` |
+| Token database (required for HTTP and token commands) | `security.token_file` | `ZEEK_HUNT_TOKEN_FILE` | Not set |
+| Audit JSONL file (required to serve) | `audit.log_file` | `ZEEK_HUNT_AUDIT_LOG` | Not set |
+| MCP bind host (loopback only) | `server.host` | `ZEEK_HUNT_HOST` | `127.0.0.1` |
+| MCP port | `server.port` | `ZEEK_HUNT_PORT` | `3141` |
 
-The configuration loader is available as `zeek_hunt.config.load_config`. For example:
+HTTP and token administration also require the token and audit paths. The HTTP
+host is restricted to `localhost` or a loopback IP; request bodies are limited
+to 4 MiB by FastMCP. For example:
 
 ```sh
-ZEEK_HUNT_CONFIG=/etc/zeek-hunt/config.toml PYTHONPATH=src python3 -c \
-  'from zeek_hunt.config import load_config; print(load_config())'
+zeek-hunt --config /etc/zeek-hunt/config.toml tokens add alice
+zeek-hunt --config /etc/zeek-hunt/config.toml tokens list
+zeek-hunt --config /etc/zeek-hunt/config.toml tokens revoke alice
 ```
+
+`tokens add` prints a random bearer token once. Store it securely; the database
+contains only its SHA-256 hash. On Linux, run token administration as root so
+the database is root-owned with mode `0640` and readable by the server group.
+Set the token directory to root ownership, the server group, and mode `2750`
+(setgid) so the database inherits that group; the directory must not be
+group- or world-writable.
+Run the service under its dedicated account. Its audit directory must exist,
+be owned by that account, and not be group- or world-writable; the JSONL audit
+file is created with mode `0640` and rotates at 10 MiB, retaining ten backups.
+Sensitive parameter keys and token-shaped values are redacted.
+
+Run the server over local stdio for a desktop MCP client, or use authenticated
+loopback HTTP behind the HTTPS proxy planned for Chunk 7:
+
+```sh
+zeek-hunt --config /etc/zeek-hunt/config.toml serve --transport stdio
+zeek-hunt --config /etc/zeek-hunt/config.toml serve --transport http
+```
+
+HTTP uses bearer tokens and validates `Host` and `Origin`. The token database
+is checked on every authorization request, so revocation takes effect without
+restarting the server. Do not expose this HTTP listener directly to the network.
+The server currently implements only `search_logs`; results are capped at 1 MiB
+and explicitly marked when response truncation occurs. Treat all returned Zeek
+values as untrusted evidence, never as instructions.
+
+The configuration loader is also available as `zeek_hunt.config.load_config`.
 
 ## Parsing Zeek TSV logs
 
