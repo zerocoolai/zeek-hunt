@@ -448,6 +448,10 @@ def _record_to_values(
             values.append(None)
             continue
 
+        # Some Zeek setups write conn.service as a comma-joined string.
+        if isinstance(value, str) and _is_string_service(log_type, column.name, "string"):
+            value = value.split(",")
+
         converted = _convert_column_value(value, column, log_type)
         if column.name == "ts":
             if not isinstance(converted, datetime):
@@ -528,6 +532,10 @@ def _convert_scalar(
     raise TsvParseError(f"Unsupported schema type {zeek_type!r} for {field_name!r}.")
 
 
+def _is_string_service(log_type: str, name: str, zeek_type: str) -> bool:
+    return (log_type, name, zeek_type) == ("conn", "service", "string")
+
+
 def _validate_log_header(
     header: TsvHeader, log_type: str, columns: tuple[LogColumn, ...]
 ) -> None:
@@ -555,6 +563,7 @@ def _validate_log_header(
         for column in columns
         if column.name in header_types
         and header_types[column.name] != column.zeek_type
+        and not _is_string_service(log_type, column.name, header_types[column.name])
     ]
     if mismatched:
         raise TsvParseError(

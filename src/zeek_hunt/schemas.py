@@ -252,6 +252,11 @@ LOG_SCHEMAS: dict[str, tuple[LogColumn, ...]] = {
         _c("kex_alg", "string"),
         _c("host_key_alg", "string"),
         _c("host_key_fingerprint", "string"),
+        _c("remote_location.country_code", "string"),
+        _c("remote_location.region", "string"),
+        _c("remote_location.city", "string"),
+        _c("remote_location.latitude", "double"),
+        _c("remote_location.longitude", "double"),
     ),
     "kerberos": (
         *_CONNECTION_PREFIX,
