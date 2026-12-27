@@ -183,7 +183,8 @@ configuration forwards the public `Host` and `Origin` so the MCP server can
 validate them against `server.public_url`.
 
 Renew a certificate when needed; `renew` leaves a still-valid certificate
-untouched and verifies its key pair. Reload Nginx after a renewal:
+untouched only when it matches the requested hostname or IP and its key pair.
+Reload Nginx after a renewal:
 
 ```sh
 sudo scripts/manage_tls_certificate.sh renew \

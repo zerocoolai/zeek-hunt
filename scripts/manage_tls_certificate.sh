@@ -136,12 +136,15 @@ if [[ "$action" == "renew" && -f "$cert_path" && -f "$key_path" ]]; then
         >/dev/null 2>&1 \
         && {
             if [[ "$host_kind" == "IP" ]]; then
-                openssl x509 -in "$cert_path" -checkip "$hostname" -noout >/dev/null 2>&1
+                openssl verify -CAfile "$cert_path" -verify_ip "$hostname" "$cert_path" \
+                    >/dev/null 2>&1
             else
-                openssl x509 -in "$cert_path" -checkhost "$hostname" -noout >/dev/null 2>&1
+                openssl verify -CAfile "$cert_path" -verify_hostname "$hostname" "$cert_path" \
+                    >/dev/null 2>&1
             fi
         } \
-        && { [[ -z "$ip" ]] || openssl x509 -in "$cert_path" -checkip "$ip" -noout >/dev/null 2>&1; } \
+        && { [[ -z "$ip" ]] || openssl verify -CAfile "$cert_path" -verify_ip "$ip" "$cert_path" \
+            >/dev/null 2>&1; } \
         && cmp -s \
             <(openssl x509 -in "$cert_path" -pubkey -noout | openssl pkey -pubin -outform DER 2>/dev/null) \
             <(openssl pkey -in "$key_path" -pubout -outform DER 2>/dev/null); then
